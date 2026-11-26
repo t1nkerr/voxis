@@ -88,6 +88,7 @@ def transcribe_audio(
         chunk_duration_seconds=CHUNK_DURATION_SECONDS,
         max_tokens_per_second=MAX_TOKENS_PER_SECOND,
         asr_prompt_term_count=len(terms),
+        max_batch=config.asr_max_batch,
     )
     try:
         asr_output = _generate_chunked_asr(
@@ -96,6 +97,7 @@ def transcribe_audio(
             chunk_duration=CHUNK_DURATION_SECONDS,
             system_prompt=system_prompt,
             progress=progress,
+            max_batch=config.asr_max_batch,
         )
     except Exception as exc:
         _emit_progress(progress, "asr", "failed", error_type=type(exc).__name__, error_message=str(exc))
@@ -142,6 +144,7 @@ def transcribe_audio(
         waveform=waveform,
         language=language,
         progress=progress,
+        max_batch=config.asr_max_batch,
     )
     truncation_gap = _truncation_gap_seconds(segments, audio_duration_s=audio.duration_s)
     if truncation_gap is not None:
@@ -243,6 +246,7 @@ def transcribe_audio(
             prompt_echo_trimmed_segment_count=prompt_echo_trimmed_segment_count,
             degeneration_retry_count=len(degeneration_retries),
             config=config,
+            decode_engine=asr_output.decode_engine,
         ),
         segments=segments,
         words=words,
@@ -261,6 +265,7 @@ def _recover_degenerate_segments(
     waveform: Any,
     language: str,
     progress: ProgressCallback | None,
+    max_batch: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     recovered: list[dict[str, Any]] = []
     retries: list[dict[str, Any]] = []
@@ -301,6 +306,7 @@ def _recover_degenerate_segments(
                 chunk_duration=DEGENERATION_RETRY_CHUNK_DURATION_SECONDS,
                 system_prompt=None,
                 progress=None,
+                max_batch=max_batch,
             )
         except Exception as exc:
             _emit_progress(
@@ -553,6 +559,7 @@ def profile_payload(
     prompt_echo_trimmed_segment_count: int = 0,
     degeneration_retry_count: int = 0,
     config: VoxisConfig | None = None,
+    decode_engine: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "profile_id": PROFILE_ID,
@@ -576,6 +583,12 @@ def profile_payload(
             "retry_count": degeneration_retry_count,
         },
     }
+    if decode_engine is not None:
+        # Batched decoding can round differently from the serial loop, so the engine is part of the profile.
+        payload["decode"] = {
+            "engine": decode_engine,
+            "max_batch": config.asr_max_batch if config is not None else None,
+        }
     if term_extraction is not None:
         payload["term_extraction"] = term_extraction_payload(term_extraction)
     if terms:
@@ -602,10 +615,14 @@ def _emit_progress(
         progress(stage, event, fields)
 
 
+SERIAL_DECODE_ENGINE_ID = "mlx_audio_serial_chunks_v1"
+
+
 @dataclass(frozen=True)
 class _ChunkedAsrOutput:
     segments: list[dict[str, Any]]
     capped_segment_indices: frozenset[int]
+    decode_engine: str
 
 
 def _generate_chunked_asr(
@@ -615,67 +632,107 @@ def _generate_chunked_asr(
     chunk_duration: float,
     system_prompt: str | None,
     progress: ProgressCallback | None,
+    max_batch: int,
 ) -> _ChunkedAsrOutput:
-    """Run ASR one chunk at a time so each chunk gets its own token cap.
+    """Run ASR per chunk so each chunk gets its own token cap.
 
     mlx-audio's chunked generate shares max_tokens across the whole file, so a single looping chunk can generate
     for hours before the degeneration guard sees any output. Driving the chunk loop here bounds each chunk and
-    flags cap hits for the existing retry.
+    flags cap hits for the existing retry. With ``max_batch > 1`` the chunks are decoded together on the GPU by
+    ``voxis.asr_batch``; ``max_batch == 1`` keeps mlx-audio's own one-chunk-at-a-time generate.
     """
     from mlx_audio.stt.models.qwen3_asr.qwen3_asr import split_audio_into_chunks  # type: ignore[import-untyped]
 
+    from voxis import asr_batch
+
     model = _load_asr_model()
     chunks = split_audio_into_chunks(waveform, sr=SAMPLE_RATE_HZ, chunk_duration=chunk_duration)
-    # mlx-audio pins the first chunk's detected language for later chunks; keep that behavior.
-    chunk_language: str | None = None if language == "auto" else language
-    segments: list[dict[str, Any]] = []
-    capped: set[int] = set()
-    for chunk_index, (chunk, offset_seconds) in enumerate(chunks):
-        chunk_seconds = len(chunk) / SAMPLE_RATE_HZ
-        max_tokens = max(MIN_CHUNK_MAX_TOKENS, math.ceil(chunk_seconds * MAX_TOKENS_PER_SECOND))
-        kwargs: dict[str, Any] = {
-            "language": chunk_language,
-            # The chunk is already split; an infinite duration keeps mlx-audio from splitting it again.
-            "chunk_duration": math.inf,
-            "max_tokens": max_tokens,
-        }
-        if system_prompt is not None:
-            kwargs["system_prompt"] = system_prompt
-        started = time.monotonic()
-        output = model.generate(chunk, **kwargs)
-        generation_tokens = int(getattr(output, "generation_tokens", 0))
-        token_cap_hit = generation_tokens >= max_tokens
-        # Offset before rounding: rounding chunk-relative times first can make adjacent chunks overlap by 1 ms.
-        chunk_segments = [
-            provider_segment_payload(
-                {
-                    **segment,
-                    "start": float(segment["start"]) + offset_seconds,
-                    "end": float(segment["end"]) + offset_seconds,
-                }
-            )
-            for segment in output.segments
-        ]
-        for segment in chunk_segments:
-            if token_cap_hit:
-                capped.add(len(segments))
-            segments.append(segment)
-        if chunk_language is None and chunk_segments:
-            chunk_language = chunk_segments[0]["language"]
+    max_tokens = [
+        max(MIN_CHUNK_MAX_TOKENS, math.ceil(len(chunk) / SAMPLE_RATE_HZ * MAX_TOKENS_PER_SECOND)) for chunk, _ in chunks
+    ]
+    chunk_outputs: list[tuple[list[dict[str, Any]], int] | None] = [None] * len(chunks)
+
+    def record(index: int, segments: list[dict[str, Any]], generation_tokens: int, elapsed_seconds: float) -> None:
+        chunk_outputs[index] = (segments, generation_tokens)
+        chunk, offset_seconds = chunks[index]
         _emit_progress(
             progress,
             "asr",
             "chunk_done",
-            chunk_index=chunk_index,
+            chunk_index=index,
             chunk_count=len(chunks),
             chunk_start=json_time(offset_seconds),
-            chunk_seconds=round(chunk_seconds, 3),
-            max_tokens=max_tokens,
+            chunk_seconds=round(len(chunk) / SAMPLE_RATE_HZ, 3),
+            max_tokens=max_tokens[index],
             generation_tokens=generation_tokens,
-            token_cap_hit=token_cap_hit,
-            chunk_elapsed_seconds=round(time.monotonic() - started, 3),
+            token_cap_hit=generation_tokens >= max_tokens[index],
+            chunk_elapsed_seconds=round(elapsed_seconds, 3),
         )
-    return _ChunkedAsrOutput(segments=segments, capped_segment_indices=frozenset(capped))
+
+    if max_batch > 1 and asr_batch.supports(model):
+        decode_engine = asr_batch.ENGINE_ID
+
+        def on_done(result: asr_batch.ChunkDecode) -> None:
+            # Same single segment mlx-audio's generate returns for an unsplit chunk.
+            segment = {"text": result.text, "language": result.language, "start": 0.0, "end": result.duration_seconds}
+            record(result.index, [segment], result.generation_tokens, result.elapsed_seconds)
+
+        asr_batch.decode_chunks(
+            model,
+            [
+                asr_batch.ChunkRequest(audio=chunk, max_tokens=cap)
+                for (chunk, _), cap in zip(chunks, max_tokens, strict=True)
+            ],
+            # mlx-audio pins the first chunk's detected language for later chunks; the batch engine does the same.
+            language=None if language == "auto" else language,
+            system_prompt=system_prompt,
+            max_batch=max_batch,
+            on_done=on_done,
+        )
+    else:
+        decode_engine = SERIAL_DECODE_ENGINE_ID
+        # mlx-audio pins the first chunk's detected language for later chunks; keep that behavior.
+        chunk_language: str | None = None if language == "auto" else language
+        for chunk_index, (chunk, _) in enumerate(chunks):
+            kwargs: dict[str, Any] = {
+                "language": chunk_language,
+                # The chunk is already split; an infinite duration keeps mlx-audio from splitting it again.
+                "chunk_duration": math.inf,
+                "max_tokens": max_tokens[chunk_index],
+            }
+            if system_prompt is not None:
+                kwargs["system_prompt"] = system_prompt
+            started = time.monotonic()
+            output = model.generate(chunk, **kwargs)
+            record(
+                chunk_index,
+                list(output.segments),
+                int(getattr(output, "generation_tokens", 0)),
+                time.monotonic() - started,
+            )
+            if chunk_language is None and output.segments:
+                chunk_language = str(output.segments[0]["language"])
+
+    segments: list[dict[str, Any]] = []
+    capped: set[int] = set()
+    for (_, offset_seconds), cap, chunk_output in zip(chunks, max_tokens, chunk_outputs, strict=True):
+        if chunk_output is None:
+            raise RuntimeError("ASR chunk decode finished without a result")
+        chunk_segments, generation_tokens = chunk_output
+        for segment in chunk_segments:
+            if generation_tokens >= cap:
+                capped.add(len(segments))
+            # Offset before rounding: rounding chunk-relative times first can make adjacent chunks overlap by 1 ms.
+            segments.append(
+                provider_segment_payload(
+                    {
+                        **segment,
+                        "start": float(segment["start"]) + offset_seconds,
+                        "end": float(segment["end"]) + offset_seconds,
+                    }
+                )
+            )
+    return _ChunkedAsrOutput(segments=segments, capped_segment_indices=frozenset(capped), decode_engine=decode_engine)
 
 
 def _segments_text(segments: list[dict[str, Any]]) -> str:

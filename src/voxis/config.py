@@ -15,6 +15,10 @@ DEFAULT_ASR_TERMS_MODEL = "qwen3.8-flash"
 DEFAULT_SPEAKER_MAP_MODEL = "deepseek-flash"
 DEFAULT_SPEAKER_MAP_BASE_URL = "https://api.deepseek.com"
 DEFAULT_POLISH_MAX_WORKERS = 20
+# Chunks decoded together on the GPU; 1 selects mlx-audio's serial chunk loop. With MLX 0.31 and the 8-bit model,
+# batches up to 9 matched serial token for token in testing; larger batches switch MLX's quantized matmul kernel,
+# so some words or punctuation can differ, and they use more memory.
+DEFAULT_ASR_MAX_BATCH = 8
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,7 @@ class VoxisConfig:
     speaker_map_model: str
     asr_terms_model: str = DEFAULT_ASR_TERMS_MODEL
     polish_max_workers: int = DEFAULT_POLISH_MAX_WORKERS
+    asr_max_batch: int = DEFAULT_ASR_MAX_BATCH
     asr_terms: tuple[str, ...] = ()
     llm_disable_thinking: bool = True
     speaker_map_base_url: str | None = None
@@ -54,6 +59,18 @@ def _parse_term_list(value: str | None) -> tuple[str, ...]:
     if not value:
         return ()
     return tuple(part.strip() for part in re.split(r"[,，]", value) if part.strip())
+
+
+def _parse_positive_int(name: str, value: str | None, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        parsed = int(value)
+    except ValueError:
+        parsed = 0
+    if parsed < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return parsed
 
 
 def load_config(
@@ -91,6 +108,7 @@ def load_config(
         speaker_map_reasoning_effort="low",
         asr_terms_model=get("VOXIS_ASR_TERMS_MODEL") or DEFAULT_ASR_TERMS_MODEL,
         polish_max_workers=DEFAULT_POLISH_MAX_WORKERS,
+        asr_max_batch=_parse_positive_int("VOXIS_ASR_MAX_BATCH", get("VOXIS_ASR_MAX_BATCH"), DEFAULT_ASR_MAX_BATCH),
         asr_terms=_parse_term_list(get("VOXIS_ASR_TERMS")),
         llm_disable_thinking=(
             disable_thinking_override if disable_thinking_override is not None else "dashscope" in llm_base_url

@@ -537,6 +537,145 @@ def test_first_pass_caps_tokens_per_chunk_offsets_segments_and_pins_detected_lan
     ]
 
 
+def _install_fake_batch_engine(
+    monkeypatch: MonkeyPatch,
+    *,
+    texts: list[str],
+    finish_order: list[int],
+    generation_tokens: list[int] | None = None,
+) -> dict[str, Any]:
+    from voxis import asr_batch
+
+    calls: dict[str, Any] = {}
+
+    def fake_decode_chunks(
+        model: object,
+        requests: list[asr_batch.ChunkRequest],
+        *,
+        language: str | None,
+        system_prompt: str | None,
+        max_batch: int,
+        on_done: Any,
+    ) -> list[asr_batch.ChunkDecode]:
+        calls.setdefault("decode_calls", []).append(
+            {
+                "language": language,
+                "system_prompt": system_prompt,
+                "max_batch": max_batch,
+                "max_tokens": [request.max_tokens for request in requests],
+                "audio_lengths": [len(request.audio) for request in requests],
+            }
+        )
+        call_index = len(calls["decode_calls"]) - 1
+        tokens = generation_tokens[min(call_index, len(generation_tokens) - 1)] if generation_tokens else 3
+        results = [
+            asr_batch.ChunkDecode(
+                index=index,
+                text=texts[min(index, len(texts) - 1)],
+                language="English",
+                generation_tokens=tokens,
+                duration_seconds=len(request.audio) / asr.SAMPLE_RATE_HZ,
+                elapsed_seconds=0.5,
+            )
+            for index, request in enumerate(requests)
+        ]
+        for index in finish_order if len(finish_order) == len(results) else range(len(results)):
+            on_done(results[index])
+        return results
+
+    monkeypatch.setattr(asr_batch, "supports", lambda model: True)
+    monkeypatch.setattr(asr_batch, "decode_chunks", fake_decode_chunks)
+    return calls
+
+
+def test_batched_asr_assembles_chunks_in_audio_order_and_records_engine(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    from voxis import asr_batch
+
+    calls = install_fake_mlx(monkeypatch, split_chunk_seconds=60.0)
+    batch_calls = _install_fake_batch_engine(monkeypatch, texts=["first chunk", "second chunk"], finish_order=[1, 0])
+    monkeypatch.setenv("VOXIS_ASR_MAX_BATCH", "4")
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=90.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    assert "asr_calls" not in calls
+    assert batch_calls["decode_calls"] == [
+        {
+            "language": None,
+            "system_prompt": batch_calls["decode_calls"][0]["system_prompt"],
+            "max_batch": 4,
+            "max_tokens": [math.ceil(60.0 * asr.MAX_TOKENS_PER_SECOND), math.ceil(30.0 * asr.MAX_TOKENS_PER_SECOND)],
+            "audio_lengths": [60 * asr.SAMPLE_RATE_HZ, 30 * asr.SAMPLE_RATE_HZ],
+        }
+    ]
+    debug = json.loads((out / "_debug" / "asr_segments.json").read_text(encoding="utf-8"))
+    assert [(segment["start"], segment["end"], segment["text"]) for segment in debug["segments"]] == [
+        (0.0, 60.0, "first chunk"),
+        (60.0, 90.0, "second chunk"),
+    ]
+    progress = [
+        json.loads(line) for line in (out / "_debug" / "progress.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    chunk_events = [event for event in progress if event["event"] == "chunk_done"]
+    assert [(event["chunk_index"], event["chunk_start"]) for event in chunk_events] == [(1, 60.0), (0, 0.0)]
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    assert run["providers"]["asr"]["decode"] == {"engine": asr_batch.ENGINE_ID, "max_batch": 4}
+
+
+def test_batched_asr_pins_language_and_retries_capped_chunk_in_batch(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    calls = install_fake_mlx(monkeypatch, split_chunk_seconds=60.0)
+    capped_tokens = math.ceil(60.0 * asr.MAX_TOKENS_PER_SECOND)
+    batch_calls = _install_fake_batch_engine(
+        monkeypatch, texts=["recovered speech"], finish_order=[0], generation_tokens=[capped_tokens, 4]
+    )
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=60.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--language", "en", "--debug"]) == 0
+
+    first, retry = batch_calls["decode_calls"]
+    assert first["language"] == "en"
+    assert first["max_tokens"] == [capped_tokens]
+    # The degeneration retry re-decodes the capped span as 30 s chunks without the context prompt.
+    assert retry["language"] == "en"
+    assert retry["system_prompt"] is None
+    assert [call["chunk_duration"] for call in calls["split_calls"]] == [
+        asr.CHUNK_DURATION_SECONDS,
+        asr.DEGENERATION_RETRY_CHUNK_DURATION_SECONDS,
+    ]
+    progress = [
+        json.loads(line) for line in (out / "_debug" / "progress.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    chunk_events = [event for event in progress if event["event"] == "chunk_done"]
+    assert [event["token_cap_hit"] for event in chunk_events] == [True]
+    debug = json.loads((out / "_debug" / "asr_segments.json").read_text(encoding="utf-8"))
+    assert len(debug["degeneration_retries"]) == 1
+
+
+def test_asr_max_batch_one_keeps_serial_generate(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    calls = install_fake_mlx(monkeypatch, split_chunk_seconds=60.0)
+    batch_calls = _install_fake_batch_engine(monkeypatch, texts=["unused"], finish_order=[0])
+    monkeypatch.setenv("VOXIS_ASR_MAX_BATCH", "1")
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=30.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    assert "decode_calls" not in batch_calls
+    assert len(calls["asr_calls"]) == 1
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    assert run["providers"]["asr"]["decode"] == {"engine": asr.SERIAL_DECODE_ENGINE_ID, "max_batch": 1}
+
+
 def test_token_cap_hit_routes_low_density_chunk_to_retry(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     capped_tokens = math.ceil(60.0 * asr.MAX_TOKENS_PER_SECOND)
     calls = install_fake_mlx(

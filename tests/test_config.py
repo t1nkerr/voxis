@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from voxis.config import load_config
 
 
@@ -148,3 +150,16 @@ def test_speaker_provider_is_separate_from_polish(tmp_path: Path) -> None:
 def test_missing_speaker_key_never_reuses_shared_key(tmp_path: Path) -> None:
     config = load_config(env_file=tmp_path / "missing", environ={"BAILIAN_API_KEY": "shared"})
     assert config.speaker_map_api_key is None
+
+
+def test_load_config_asr_max_batch_defaults_and_reads_environment(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.env"
+
+    assert load_config(environ={}, env_file=missing).asr_max_batch == 8
+    assert load_config(environ={"VOXIS_ASR_MAX_BATCH": "1"}, env_file=missing).asr_max_batch == 1
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "many"])
+def test_load_config_rejects_invalid_asr_max_batch(tmp_path: Path, value: str) -> None:
+    with pytest.raises(ValueError, match="VOXIS_ASR_MAX_BATCH"):
+        load_config(environ={"VOXIS_ASR_MAX_BATCH": value}, env_file=tmp_path / "missing.env")

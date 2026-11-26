@@ -121,6 +121,14 @@ over file values.
   than automatically replaced with Unknown; structural validation remains enforced.
 - `VOXIS_ASR_TERMS`: comma-separated glossary terms merged into every ASR prompt.
   Empty by default.
+- `VOXIS_ASR_MAX_BATCH`: ASR chunks decoded together on the GPU. Default `8`; `1`
+  restores the serial chunk loop. Measured on an Apple Silicon Mac with MLX 0.31 and
+  96 one-minute chunks (results may vary with hardware, input and MLX version):
+  batch 8 matched serial output token for token in about 40% of the time, with a peak
+  about 2 GB higher. Batch 32 was about 4x faster than serial and peaked near 10 GB;
+  from 10 chunks per batch MLX uses a different 8-bit matmul kernel, so some words or
+  punctuation can differ. On a 24-hour dev set batch 32 moved per-dataset error rates
+  by -0.0017 to +0.0002.
 - `VOXIS_LLM_DISABLE_THINKING`: `true`/`false` control for sending `enable_thinking=false`
   to the shared ASR-term/polish endpoint. Defaults to on for DashScope URLs, off otherwise.
   Speaker mapping uses its separate low-thinking configuration.
