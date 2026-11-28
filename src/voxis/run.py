@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ from voxis.diarization_policy import (
 from voxis.diarize import (
     DIARIZATION_BACKEND_ID,
     DIARIZATION_MODEL_ID,
+    DiarizationCancelled,
     DiarizationResult,
     SORTFORMER_CONFIG,
     diarize_audio,
@@ -59,6 +62,8 @@ class TranscribeOptions:
 class _ProgressReporter:
     def __init__(self, out_dir: Path, *, debug: bool) -> None:
         self._started = time.monotonic()
+        # Diarization reports from its own thread while ASR runs.
+        self._lock = threading.Lock()
         self._path: Path | None = None
         if debug:
             debug_dir = out_dir / "_debug"
@@ -68,18 +73,20 @@ class _ProgressReporter:
             self._path.write_text("", encoding="utf-8")
 
     def event(self, stage: str, event: str, fields: dict[str, Any] | None = None) -> None:
-        elapsed = round(time.monotonic() - self._started, 3)
-        payload = {
-            "time_utc": _now(),
-            "elapsed_seconds": elapsed,
-            "stage": stage,
-            "event": event,
-            **(fields or {}),
-        }
-        print(f"voxis {stage} {event} elapsed={elapsed:.3f}s", file=sys.stderr, flush=True)
-        if self._path is not None:
-            with self._path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+        # Timestamps are taken under the lock so the log stays in time order across threads.
+        with self._lock:
+            elapsed = round(time.monotonic() - self._started, 3)
+            payload = {
+                "time_utc": _now(),
+                "elapsed_seconds": elapsed,
+                "stage": stage,
+                "event": event,
+                **(fields or {}),
+            }
+            print(f"voxis {stage} {event} elapsed={elapsed:.3f}s", file=sys.stderr, flush=True)
+            if self._path is not None:
+                with self._path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def transcribe(options: TranscribeOptions, config: VoxisConfig) -> int:
@@ -255,17 +262,35 @@ def _run_asr_and_diarization(
             ),
             None,
         )
-    asr_result = transcribe_audio(
-        audio,
-        context=options.context,
-        language=options.language,
-        config=config,
-        progress=progress.event,
-        require_complete_alignment=True,
-    )
+    # Sortformer is a separate process that only partly competes with MLX for the GPU, so it runs during ASR and
+    # alignment rather than after them. A failed ASR stops it; a failed diarization is reported once ASR finishes.
+    cancel = threading.Event()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="voxis-diarize") as pool:
+        diarization = pool.submit(_diarize, audio, progress, cancel)
+        try:
+            asr_result = transcribe_audio(
+                audio,
+                context=options.context,
+                language=options.language,
+                config=config,
+                progress=progress.event,
+                require_complete_alignment=True,
+            )
+            diarization_result = diarization.result()
+        except BaseException:
+            # Also covers an interrupt while waiting for diarization, so leaving the pool never waits on Sortformer.
+            cancel.set()
+            raise
+    return asr_result, diarization_result
+
+
+def _diarize(audio: LoadedAudio, progress: _ProgressReporter, cancel: threading.Event) -> DiarizationResult:
     progress.event("diarization", "started")
     try:
-        diarization_result = diarize_audio(audio)
+        diarization_result = diarize_audio(audio, cancel=cancel)
+    except DiarizationCancelled:
+        progress.event("diarization", "cancelled")
+        raise
     except Exception as exc:
         progress.event("diarization", "failed", {"error_type": type(exc).__name__, "error_message": str(exc)})
         raise
@@ -277,7 +302,7 @@ def _run_asr_and_diarization(
             "runtime_seconds": round(diarization_result.runtime_seconds, 3),
         },
     )
-    return asr_result, diarization_result
+    return diarization_result
 
 
 def _transcript_markdown(

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import signal
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any, cast
@@ -12,9 +16,11 @@ import pytest
 from pytest import MonkeyPatch
 
 from voxis import asr
+from voxis.config import load_config
+from voxis import run as run_module
 from voxis.audio import LoadedAudio
 from voxis.cli import build_parser, main
-from voxis.diarize import DiarizationResult
+from voxis.diarize import DiarizationCancelled, DiarizationResult
 from voxis.diarization_types import DiarizeSpan
 from voxis.llm import LLMResponse
 from voxis.polish import PolishResult
@@ -401,18 +407,17 @@ def test_transcribe_writes_plain_transcript_when_alignment_fails(tmp_path: Path,
     assert debug["alignment_errors"][0]["error_type"] == "RuntimeError"
 
 
-def test_diarized_transcribe_fails_before_diarization_when_alignment_fails(
+def test_diarized_transcribe_cancels_running_diarization_when_alignment_fails(
     tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     calls = install_fake_mlx(monkeypatch, fail_alignment=True)
-    diarization_called = False
+    cancelled: list[bool] = []
 
-    def unexpected_diarization(_audio: LoadedAudio) -> DiarizationResult:
-        nonlocal diarization_called
-        diarization_called = True
-        raise AssertionError("diarization must not run after an unresolved alignment error")
+    def diarization_until_cancelled(_audio: LoadedAudio, *, cancel: threading.Event) -> DiarizationResult:
+        cancelled.append(cancel.wait(timeout=10))
+        raise DiarizationCancelled("Sortformer was cancelled: fluidaudio")
 
-    monkeypatch.setattr("voxis.run.diarize_audio", unexpected_diarization)
+    monkeypatch.setattr("voxis.run.diarize_audio", diarization_until_cancelled)
     audio = tmp_path / "sample.wav"
     audio.write_bytes(b"fake audio")
     out = tmp_path / "out"
@@ -420,8 +425,11 @@ def test_diarized_transcribe_fails_before_diarization_when_alignment_fails(
     assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--diarize", "--debug"]) == 1
 
     assert calls["aligner_calls"]
-    assert diarization_called is False
-    assert "diarization requires complete word timestamps" in capsys.readouterr().err
+    assert cancelled == [True]
+    # The run reports the alignment failure, not the cancellation it caused.
+    err = capsys.readouterr().err
+    assert "diarization requires complete word timestamps" in err
+    assert "voxis diarization cancelled" in err
     assert not (out / "transcript.md").exists()
     assert not (out / "run.json").exists()
     progress = [
@@ -1101,7 +1109,7 @@ def test_diarized_run_loads_audio_once_and_shares_loaded_audio_with_sortformer(
     calls = install_fake_mlx(monkeypatch)
     seen: dict[str, LoadedAudio] = {}
 
-    def fake_diarize(audio: LoadedAudio) -> DiarizationResult:
+    def fake_diarize(audio: LoadedAudio, *, cancel: threading.Event) -> DiarizationResult:
         seen["diarize"] = audio
         return fake_diarization_result([DiarizeSpan(start=0.0, end=1.0, speaker="SPEAKER_00")])
 
@@ -1114,6 +1122,86 @@ def test_diarized_run_loads_audio_once_and_shares_loaded_audio_with_sortformer(
 
     assert len(calls["load_audio"]) == 1
     assert seen["diarize"].path == audio.resolve()
+
+
+def test_diarization_runs_while_asr_runs(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    install_fake_mlx(monkeypatch)
+    # Each side waits for the other to start, so a sequential run breaks the barrier instead of hanging.
+    both_running = threading.Barrier(2, timeout=5)
+    transcribe = run_module.transcribe_audio
+
+    def asr_after_barrier(*args: Any, **kwargs: Any) -> Any:
+        both_running.wait()
+        return transcribe(*args, **kwargs)
+
+    def diarize_after_barrier(audio: LoadedAudio, *, cancel: threading.Event) -> DiarizationResult:
+        both_running.wait()
+        return fake_diarization_result([DiarizeSpan(start=0.0, end=1.0, speaker="SPEAKER_00")])
+
+    monkeypatch.setattr("voxis.run.transcribe_audio", asr_after_barrier)
+    monkeypatch.setattr("voxis.run.diarize_audio", diarize_after_barrier)
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--diarize"]) == 0
+    assert json.loads((out / "run.json").read_text(encoding="utf-8"))["status"] == "succeeded"
+
+
+def test_interrupt_while_waiting_for_diarization_cancels_it(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    install_fake_mlx(monkeypatch)
+    asr_finished = threading.Event()
+    cancelled: list[bool] = []
+    transcribe = run_module.transcribe_audio
+
+    def asr_then_signal(*args: Any, **kwargs: Any) -> Any:
+        result = transcribe(*args, **kwargs)
+        asr_finished.set()
+        return result
+
+    def diarize_until_cancelled(audio: LoadedAudio, *, cancel: threading.Event) -> DiarizationResult:
+        assert asr_finished.wait(timeout=5)
+        # Ctrl-C reaches the main thread while it waits for this result.
+        threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+        cancelled.append(cancel.wait(timeout=10))
+        raise DiarizationCancelled("Sortformer was cancelled: fluidaudio")
+
+    monkeypatch.setattr("voxis.run.transcribe_audio", asr_then_signal)
+    monkeypatch.setattr("voxis.run.diarize_audio", diarize_until_cancelled)
+    options = cast(Any, types.SimpleNamespace(diarize=True, context=None, language="en"))
+    progress = run_module._ProgressReporter(tmp_path, debug=False)
+    audio = LoadedAudio(
+        path=tmp_path / "a.wav", sample_rate_hz=16_000, waveform=np.zeros(16_000, np.float32), duration_s=1.0
+    )
+    started = time.monotonic()
+
+    with pytest.raises(KeyboardInterrupt):
+        run_module._run_asr_and_diarization(
+            audio, options=options, config=load_config(env_file=tmp_path / "missing.env", environ={}), progress=progress
+        )
+
+    assert cancelled == [True]
+    assert time.monotonic() - started < 5
+
+
+def test_diarization_failure_fails_the_run_after_asr(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = install_fake_mlx(monkeypatch)
+
+    def failing_diarization(audio: LoadedAudio, *, cancel: threading.Event) -> DiarizationResult:
+        raise RuntimeError("Sortformer failed with exit code 3: boom")
+
+    monkeypatch.setattr("voxis.run.diarize_audio", failing_diarization)
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--diarize"]) == 1
+
+    assert calls["aligner_calls"]
+    assert "Sortformer failed with exit code 3: boom" in capsys.readouterr().err
+    assert not (out / "transcript.md").exists()
 
 
 def test_speaker_map_maps_names_before_transcript_output(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -1612,7 +1700,7 @@ def fake_diarization_result(spans: list[DiarizeSpan]) -> DiarizationResult:
 def install_fake_diarize(monkeypatch: MonkeyPatch, spans: list[DiarizeSpan]) -> None:
     monkeypatch.setattr(
         "voxis.run.diarize_audio",
-        lambda audio: fake_diarization_result(spans),
+        lambda audio, cancel: fake_diarization_result(spans),
     )
 
 

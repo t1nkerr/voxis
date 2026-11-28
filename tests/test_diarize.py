@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import signal
+import threading
+import time
 import wave
 from pathlib import Path
 
@@ -7,7 +11,13 @@ import numpy as np
 import pytest
 
 from voxis.audio import LoadedAudio
-from voxis.diarize import _parse_sortformer_spans, _sortformer_command, diarize_audio
+from voxis.diarize import (
+    DiarizationCancelled,
+    _parse_sortformer_spans,
+    _run_sortformer,
+    _sortformer_command,
+    diarize_audio,
+)
 from voxis.diarization_types import DiarizeSpan, Turn, format_timestamp, spans_payload, turns_payload
 
 
@@ -204,3 +214,132 @@ def test_diarize_audio_times_out_hung_sortformer(tmp_path: Path, monkeypatch: py
         diarize_audio(audio)
 
     assert "Sortformer timed out after 0.2 seconds" in str(exc_info.value)
+
+
+def _wait_for_pid(pid_file: Path, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while not pid_file.exists() or not pid_file.read_text().strip():
+        assert time.monotonic() < deadline, "fake Sortformer never started"
+        time.sleep(0.01)
+    return int(pid_file.read_text())
+
+
+def _assert_gone(pid: int, timeout: float = 2.0) -> None:
+    # A killed orphan is reaped by launchd/init, so allow a moment before it disappears.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        assert time.monotonic() < deadline, f"process {pid} is still running"
+        time.sleep(0.02)
+
+
+def _fake_sortformer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> LoadedAudio:
+    executable = tmp_path / "fluidaudio"
+    executable.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/bin:/usr/bin")
+    return LoadedAudio(
+        path=tmp_path / "audio.wav",
+        sample_rate_hz=16_000,
+        waveform=np.zeros(16_000, dtype=np.float32),
+        duration_s=1.0,
+    )
+
+
+def _diarize_in_thread(audio: LoadedAudio, cancel: threading.Event) -> tuple[threading.Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            diarize_audio(audio, cancel=cancel)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, errors
+
+
+def test_diarize_audio_cancel_kills_running_sortformer_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "pid"
+    audio = _fake_sortformer(tmp_path, monkeypatch, f"echo $$ > {pid_file}\nexec sleep 30")
+    cancel = threading.Event()
+    thread, errors = _diarize_in_thread(audio, cancel)
+    pid = _wait_for_pid(pid_file)
+
+    cancelled_at = time.monotonic()
+    cancel.set()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert time.monotonic() - cancelled_at < 3
+    assert len(errors) == 1 and isinstance(errors[0], DiarizationCancelled)
+    _assert_gone(pid)
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+def test_diarize_audio_stop_kills_descendants_holding_its_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    # A wrapper that starts the real work as a child: killing only the wrapper would leave the child holding
+    # stdout/stderr open, and cleanup would wait for it.
+    pid_file = tmp_path / "pid"
+    audio = _fake_sortformer(tmp_path, monkeypatch, f"sleep 30 &\necho $! > {pid_file}\nwait")
+    if stop == "timeout":
+        # Long enough for the wrapper to start its child and report it before the deadline.
+        monkeypatch.setattr("voxis.diarize.SORTFORMER_TIMEOUT_SECONDS", 1.5)
+    cancel = threading.Event()
+    thread, errors = _diarize_in_thread(audio, cancel)
+    child = _wait_for_pid(pid_file)
+
+    stopped_at = time.monotonic()
+    if stop == "cancel":
+        cancel.set()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert time.monotonic() - stopped_at < 3
+    expected = DiarizationCancelled if stop == "cancel" else RuntimeError
+    assert len(errors) == 1 and isinstance(errors[0], expected)
+    _assert_gone(child)
+
+
+def test_diarize_audio_already_cancelled_does_not_write_audio_or_start_sortformer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = tmp_path / "started"
+    audio = _fake_sortformer(tmp_path, monkeypatch, f"touch {started}")
+    written: list[Path] = []
+    monkeypatch.setattr("voxis.diarize._write_sortformer_wav", lambda audio, path: written.append(path))
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(DiarizationCancelled):
+        diarize_audio(audio, cancel=cancel)
+
+    assert written == []
+    assert not started.exists()
+
+
+def test_interrupted_sortformer_kills_children_of_a_leader_that_already_exited(tmp_path: Path) -> None:
+    # The leader exits at once, leaving a child that holds the pipes; Ctrl-C then arrives while output is being
+    # read, after communicate() may already have reaped the leader.
+    pid_file = tmp_path / "pid"
+    command = ["/bin/sh", "-c", f"/bin/sleep 30 & echo $! > {pid_file}; exit 0"]
+
+    def interrupt_once_child_runs() -> None:
+        _wait_for_pid(pid_file)
+        time.sleep(0.2)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt_once_child_runs).start()
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_sortformer(command, cancel=None)
+
+    _assert_gone(_wait_for_pid(pid_file))

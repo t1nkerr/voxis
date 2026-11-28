@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from dataclasses import dataclass
@@ -25,8 +28,15 @@ SORTFORMER_INSTALL_HINT = (
     "(see https://github.com/t1nkerr/voxis#diarization-setup), then verify with `which fluidaudio`."
 )
 SORTFORMER_TIMEOUT_SECONDS = 3600
+SORTFORMER_POLL_SECONDS = 0.5
+# After the process group is killed, output still held open by an escaped descendant is abandoned after this long.
+SORTFORMER_DRAIN_SECONDS = 2.0
 SORTFORMER_SAMPLE_RATE_HZ = 16_000
 SORTFORMER_SPEAKER_RE = re.compile(r"(?:speaker\s*)?(\d+)$", re.IGNORECASE)
+
+
+class DiarizationCancelled(RuntimeError):
+    """Sortformer was stopped because the caller no longer needs its result."""
 
 
 @dataclass(frozen=True)
@@ -40,11 +50,12 @@ class DiarizationResult:
     raw_payload: dict[str, Any]
 
 
-def diarize_audio(audio: LoadedAudio) -> DiarizationResult:
+def diarize_audio(audio: LoadedAudio, *, cancel: threading.Event | None = None) -> DiarizationResult:
     """Run the production Sortformer diarizer and normalize spans.
 
     This is intentionally a clean Sortformer path with no alternate
-    diarization backend in the active production flow.
+    diarization backend in the active production flow. Setting ``cancel`` kills Sortformer and raises
+    DiarizationCancelled.
     """
 
     executable = SORTFORMER_EXECUTABLE
@@ -54,17 +65,12 @@ def diarize_audio(audio: LoadedAudio) -> DiarizationResult:
     with tempfile.TemporaryDirectory(prefix="voxis-sortformer-") as tmp:
         wav_path = Path(tmp) / "sortformer_input.wav"
         raw_path = Path(tmp) / "sortformer_raw.json"
-        _write_sortformer_wav(audio, wav_path)
         command = _sortformer_command(wav_path, raw_path)
+        _raise_if_cancelled(cancel, command)
+        _write_sortformer_wav(audio, wav_path)
+        _raise_if_cancelled(cancel, command)
         started = time.perf_counter()
-        try:
-            completed = subprocess.run(
-                command, check=False, capture_output=True, text=True, timeout=SORTFORMER_TIMEOUT_SECONDS
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"Sortformer timed out after {SORTFORMER_TIMEOUT_SECONDS} seconds: {command[0]}"
-            ) from exc
+        completed = _run_sortformer(command, cancel=cancel)
         runtime_seconds = time.perf_counter() - started
         if completed.returncode != 0:
             stderr = completed.stderr.strip() or completed.stdout.strip()
@@ -89,6 +95,59 @@ def diarize_audio(audio: LoadedAudio) -> DiarizationResult:
         },
         raw_payload=_raw_payload_summary(raw_payload),
     )
+
+
+def _run_sortformer(command: list[str], *, cancel: threading.Event | None) -> subprocess.CompletedProcess[str]:
+    """Run Sortformer to completion, killing it on timeout, on cancel, or if the caller is interrupted.
+
+    Sortformer runs in its own process group, so cleanup kills anything it started too, and cleanup never waits
+    long for output pipes a descendant might still hold.
+    """
+    deadline = time.monotonic() + SORTFORMER_TIMEOUT_SECONDS
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+    )
+    finished = False
+    try:
+        while True:
+            try:
+                wait = min(SORTFORMER_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
+                stdout, stderr = process.communicate(timeout=wait)
+                finished = True
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                _raise_if_cancelled(cancel, command)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Sortformer timed out after {SORTFORMER_TIMEOUT_SECONDS} seconds: {command[0]}"
+                    ) from None
+    finally:
+        # Not returncode: an interrupted communicate() can reap a leader that exited while its children run on.
+        if not finished:
+            _kill_process_group(process)
+
+
+def _kill_process_group(process: subprocess.Popen[str]) -> None:
+    # The group id is the leader's pid. It cannot name another group while the leader is unreaped or any of its
+    # descendants are still in the group, which are the cases this kill is for; once the group is empty, the only
+    # risk is the pid having been recycled into a new group leader in the moments since, which is accepted.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    try:
+        process.communicate(timeout=SORTFORMER_DRAIN_SECONDS)
+    except subprocess.TimeoutExpired:
+        # A descendant left the group and still holds the pipes; stop reading rather than wait on it.
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def _raise_if_cancelled(cancel: threading.Event | None, command: list[str]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise DiarizationCancelled(f"Sortformer was cancelled: {command[0]}")
 
 
 def _sortformer_command(audio_path: Path, output_path: Path) -> list[str]:
