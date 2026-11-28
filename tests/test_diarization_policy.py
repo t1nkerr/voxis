@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import random
 from dataclasses import replace
+from typing import Any
+from unittest.mock import patch
 
+import pytest
+
+from voxis import diarization_policy
 from voxis.diarization_policy import (
     AssignedWord,
     apply_sortformer_policy,
@@ -241,3 +247,43 @@ def _word(text: str, start: float, end: float, speaker: str, overlaps: dict[str,
         assignment_reason="test",
         overlaps=overlaps,
     )
+
+
+def _assign_by_scanning_every_span(words: list[dict[str, Any]], spans: list[DiarizeSpan]) -> list[AssignedWord]:
+    """The assignment as it was before the span index: every word checked against every span."""
+    with patch.object(diarization_policy, "_SpanIndex", _ScanEverySpan):
+        return assign_words_by_largest_overlap(words, spans)
+
+
+class _ScanEverySpan:
+    def __init__(self, spans: list[DiarizeSpan]) -> None:
+        self.spans = sorted(spans, key=lambda span: (span.start, span.end, span.speaker))
+
+    def overlapping(self, start: float, end: float) -> list[DiarizeSpan]:
+        return self.spans
+
+    def near(self, point: float) -> list[DiarizeSpan]:
+        return self.spans
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_span_index_assigns_exactly_like_scanning_every_span(seed: int) -> None:
+    rng = random.Random(seed)
+    grid = rng.choice([0.01, 0.08, 0.5])  # coarse grids make tied distances and touching edges common
+    spans = []
+    for _ in range(rng.randint(1, 40)):
+        start = round(rng.uniform(0, 60) / grid) * grid
+        # Mostly short turns, some long ones that reach over many others.
+        length = round(rng.choice([rng.uniform(0, 3), rng.uniform(0, 3), rng.uniform(5, 40)]) / grid) * grid
+        spans.append(DiarizeSpan(start=start, end=start + length, speaker=f"SPEAKER_0{rng.randint(0, 3)}"))
+    words = []
+    for _ in range(300):
+        start = round(rng.uniform(-5, 110) / grid) * grid
+        end = start + rng.choice([0.0, 0.0, grid, round(rng.uniform(0, 2) / grid) * grid])
+        words.append({"text": "w", "start": start, "end": end})
+
+    indexed = assign_words_by_largest_overlap(words, spans)
+
+    expected = _assign_by_scanning_every_span(words, spans)
+    assert indexed == expected
+    assert [list(word.overlaps.items()) for word in indexed] == [list(word.overlaps.items()) for word in expected]
