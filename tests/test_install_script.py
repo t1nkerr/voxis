@@ -121,6 +121,7 @@ if [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi
 """,
     )
     write_executable(fake_bin / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    write_executable(fake_bin / "ffprobe", "#!/bin/sh\nexit 0\n")
     write_executable(
         fake_bin / "uv",
         """#!/bin/sh

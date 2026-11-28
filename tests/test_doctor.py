@@ -9,7 +9,11 @@ from voxis.doctor import run_doctor
 
 
 def test_doctor_base_is_ready_when_optional_features_are_missing(monkeypatch: MonkeyPatch) -> None:
-    install_doctor_fakes(monkeypatch, executables={"ffmpeg": "/opt/homebrew/bin/ffmpeg"}, api_key=None)
+    install_doctor_fakes(
+        monkeypatch,
+        executables={"ffmpeg": "/opt/homebrew/bin/ffmpeg", "ffprobe": "/opt/homebrew/bin/ffprobe"},
+        api_key=None,
+    )
     output = StringIO()
 
     exit_code = run_doctor(stream=output)
@@ -23,7 +27,9 @@ def test_doctor_base_is_ready_when_optional_features_are_missing(monkeypatch: Mo
 
 
 def test_doctor_require_diarize_fails_without_fluidaudio(monkeypatch: MonkeyPatch) -> None:
-    install_doctor_fakes(monkeypatch, executables={"ffmpeg": "/opt/homebrew/bin/ffmpeg"})
+    install_doctor_fakes(
+        monkeypatch, executables={"ffmpeg": "/opt/homebrew/bin/ffmpeg", "ffprobe": "/opt/homebrew/bin/ffprobe"}
+    )
     output = StringIO()
 
     exit_code = run_doctor(require_diarize=True, stream=output)
@@ -37,6 +43,7 @@ def test_doctor_reports_full_readiness(monkeypatch: MonkeyPatch) -> None:
         monkeypatch,
         executables={
             "ffmpeg": "/opt/homebrew/bin/ffmpeg",
+            "ffprobe": "/opt/homebrew/bin/ffprobe",
             "fluidaudio": "/Users/test/.local/bin/fluidaudio",
         },
         api_key="configured",

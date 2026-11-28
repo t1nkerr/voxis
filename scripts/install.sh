@@ -43,8 +43,8 @@ if ! command -v uv >/dev/null 2>&1; then
   echo "uv is required. Install it with: brew install uv" >&2
   exit 1
 fi
-if ! command -v ffmpeg >/dev/null 2>&1; then
-  echo "ffmpeg is required. Install it with: brew install ffmpeg" >&2
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+  echo "ffmpeg and ffprobe are required. Install them with: brew install ffmpeg" >&2
   exit 1
 fi
 if [[ "$with_diarize" -eq 1 ]]; then

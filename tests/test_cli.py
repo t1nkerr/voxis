@@ -60,6 +60,14 @@ def test_transcribe_writes_phase_one_outputs(
     assert run["options"]["debug"] is True
     assert run["providers"]["asr"]["asr_model_id"] == "mlx-community/Qwen3-ASR-1.7B-8bit"
     assert run["providers"]["asr"]["device"]["selected"] == "Device(gpu, 0)"
+    assert run["providers"]["asr"]["audio_preprocessing"] == {
+        "policy_id": "ffmpeg_first_stream_swr_channel_mean_v1",
+        "stream": "first_audio_stream",
+        "resampler": "ffmpeg_swr_default",
+        "downmix": "arithmetic_channel_mean",
+        "sample_format": "f32le",
+        "ffmpeg_version": "7.1-test",
+    }
     assert run["providers"]["alignment"]["device"]["selected"] == "Device(gpu, 0)"
     assert run["providers"]["diarization"]["enabled"] is False
     assert run["providers"]["diarization"]["backend"] == "sortformer"
@@ -1631,9 +1639,12 @@ def install_fake_mlx(
     calls: dict[str, Any] = {}
     utils = cast(Any, types.ModuleType("mlx_audio.stt.utils"))
 
-    def fake_load_audio(audio: str, sr: int) -> list[float]:
-        calls.setdefault("load_audio", []).append({"audio": audio, "sr": sr})
-        return [0.0] * sr
+    def fake_decode(path: Path, *, sample_rate_hz: int) -> np.ndarray:
+        calls.setdefault("load_audio", []).append({"audio": str(path), "sr": sample_rate_hz})
+        return np.zeros(sample_rate_hz, dtype=np.float32)
+
+    monkeypatch.setattr("voxis.audio._decode_mono_float32", fake_decode)
+    monkeypatch.setattr("voxis.audio._ffmpeg_version", lambda: "7.1-test")
 
     default_asr_outputs = [[{"start": 0.0, "end": 0.5, "text": "Hello Claude Code", "language": language}]]
     asr_output_sets = asr_outputs or default_asr_outputs
@@ -1696,7 +1707,6 @@ def install_fake_mlx(
             return FakeAlignerModel()
         return FakeAsrModel()
 
-    utils.load_audio = fake_load_audio
     utils.load_model = fake_load_model
     qwen3_asr = cast(Any, types.ModuleType("mlx_audio.stt.models.qwen3_asr.qwen3_asr"))
     qwen3_asr.split_audio_into_chunks = fake_split_audio_into_chunks

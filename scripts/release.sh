@@ -17,7 +17,7 @@ script is run again.
                      ./scripts/install.sh --with-diarize to build one with its
                      frameworks.
 
-Requires macOS on Apple Silicon, uv, git, and ffmpeg.
+Requires macOS on Apple Silicon, uv, git, ffmpeg, and ffprobe.
 USAGE
 }
 
@@ -55,7 +55,7 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
   echo "Voxis requires macOS on Apple Silicon (arm64)." >&2
   exit 1
 fi
-for tool in uv git ffmpeg; do
+for tool in uv git ffmpeg ffprobe; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "$tool is required." >&2
     exit 1

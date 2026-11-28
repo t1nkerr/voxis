@@ -34,6 +34,7 @@ def run_doctor(*, require_diarize: bool = False, stream: TextIO = sys.stdout) ->
             required=True,
         ),
         _executable_check("ffmpeg", required=True),
+        _executable_check("ffprobe", required=True),
         _executable_check("fluidaudio", required=require_diarize),
         DoctorCheck(
             name="LLM API key",

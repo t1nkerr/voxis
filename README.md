@@ -8,7 +8,7 @@ alignment, optional speaker diarization and LLM transcript polish.
 - macOS on Apple Silicon (MLX)
 - Python 3.12
 - [uv](https://docs.astral.sh/uv/)
-- ffmpeg for audio decoding (`brew install ffmpeg`)
+- ffmpeg and ffprobe for audio decoding (both come with `brew install ffmpeg`)
 - Optional, for `--diarize`: the [FluidAudio](https://github.com/FluidInference/FluidAudio)
   CLI installed as `fluidaudio` on `PATH` (see below)
 - Optional, for LLM features: an API key for an OpenAI-compatible endpoint

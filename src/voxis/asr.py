@@ -247,6 +247,7 @@ def transcribe_audio(
             degeneration_retry_count=len(degeneration_retries),
             config=config,
             decode_engine=asr_output.decode_engine,
+            audio_preprocessing=audio.preprocessing,
         ),
         segments=segments,
         words=words,
@@ -560,6 +561,7 @@ def profile_payload(
     degeneration_retry_count: int = 0,
     config: VoxisConfig | None = None,
     decode_engine: str | None = None,
+    audio_preprocessing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "profile_id": PROFILE_ID,
@@ -589,6 +591,8 @@ def profile_payload(
             "engine": decode_engine,
             "max_batch": config.asr_max_batch if config is not None else None,
         }
+    if audio_preprocessing is not None:
+        payload["audio_preprocessing"] = audio_preprocessing
     if term_extraction is not None:
         payload["term_extraction"] = term_extraction_payload(term_extraction)
     if terms:
