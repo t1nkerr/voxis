@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+import numpy as np
+
 from voxis.asr_terms import (
     PromptEchoResult,
     TermExtractionResult,
@@ -24,6 +26,7 @@ from voxis.asr_terms import (
     term_extraction_payload,
 )
 from voxis.audio import LoadedAudio, json_time, provider_segment_payload, sha256_text
+from voxis.align_pipeline import AlignRequest, align_segments
 from voxis.audio_encoder import audio_encoder_payload, install_fast_audio_encoder
 from voxis.config import VoxisConfig
 
@@ -180,24 +183,26 @@ def transcribe_audio(
         words: list[dict[str, Any]] = []
         alignment_errors: list[dict[str, str]] = []
 
+        requests = []
         for segment in segments:
-            start = float(segment["start"])
-            end = float(segment["end"])
-            start_sample = max(0, int(start * SAMPLE_RATE_HZ))
-            end_sample = min(len(waveform), max(start_sample, int(end * SAMPLE_RATE_HZ)))
-            try:
-                aligned = aligner.generate(
-                    audio=waveform[start_sample:end_sample],
+            start_sample = max(0, int(float(segment["start"]) * SAMPLE_RATE_HZ))
+            end_sample = min(len(waveform), max(start_sample, int(float(segment["end"]) * SAMPLE_RATE_HZ)))
+            requests.append(
+                AlignRequest(
+                    audio=np.asarray(waveform[start_sample:end_sample]),
                     text=str(segment["text"]),
                     language=str(segment["language"]),
                 )
-            except Exception as exc:
+            )
+        for segment, aligned in zip(segments, align_segments(aligner, requests), strict=True):
+            start = float(segment["start"])
+            if isinstance(aligned, Exception):
                 alignment_errors.append(
                     {
                         "segment_start": str(segment["start"]),
                         "segment_end": str(segment["end"]),
-                        "error_type": type(exc).__name__,
-                        "error_message": str(exc),
+                        "error_type": type(aligned).__name__,
+                        "error_message": str(aligned),
                     }
                 )
                 continue

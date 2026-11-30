@@ -20,6 +20,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 POLICY_ID = "qwen3_audio_encoder_windowed_matmul_conv_v1"
 ACTIVATION_DTYPE = "bfloat16"
 CHUNK_FRAMES = 100
@@ -68,7 +70,14 @@ def encode(tower: Any, input_features: Any, feature_attention_mask: Any, *, dtyp
     import mlx.core as mx
     import mlx.nn as nn
 
-    total = int(feature_attention_mask.sum().item()) if feature_attention_mask is not None else input_features.shape[-1]
+    # Count the mask on the host. Callers build the mask from NumPy, so converting it back needs no GPU work, while
+    # an MLX sum().item() would queue behind, and wait for, everything already on the GPU stream. A mask produced
+    # by lazy GPU work would still be evaluated here.
+    total = (
+        int(np.asarray(feature_attention_mask).sum())
+        if feature_attention_mask is not None
+        else input_features.shape[-1]
+    )
     chunks = math.ceil(total / CHUNK_FRAMES)
     # mlx-audio pads every chunk to the longest one, so a lone short chunk keeps its own width.
     width = CHUNK_FRAMES if chunks > 1 else total
