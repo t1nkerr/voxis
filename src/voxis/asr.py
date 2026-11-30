@@ -24,6 +24,7 @@ from voxis.asr_terms import (
     term_extraction_payload,
 )
 from voxis.audio import LoadedAudio, json_time, provider_segment_payload, sha256_text
+from voxis.audio_encoder import audio_encoder_payload, install_fast_audio_encoder
 from voxis.config import VoxisConfig
 
 ASR_MODEL_ID = "mlx-community/Qwen3-ASR-1.7B-8bit"
@@ -572,6 +573,8 @@ def profile_payload(
         "max_tokens_per_second": MAX_TOKENS_PER_SECOND,
         "min_chunk_max_tokens": MIN_CHUNK_MAX_TOKENS,
         "language": language,
+        # Both the ASR model and the aligner run their audio encoder through voxis.audio_encoder.
+        "audio_encoder": audio_encoder_payload(),
         "degeneration_guard": {
             "policy_id": DEGENERATION_POLICY_ID,
             "minimum_duration_seconds": DEGENERATION_MIN_DURATION_SECONDS,
@@ -757,11 +760,15 @@ def _truncation_gap_seconds(segments: list[dict[str, Any]], *, audio_duration_s:
 def _load_asr_model() -> Any:
     from mlx_audio.stt.utils import load_model  # type: ignore[import-untyped]
 
-    return load_model(ASR_MODEL_ID)
+    model = load_model(ASR_MODEL_ID)
+    install_fast_audio_encoder(model)
+    return model
 
 
 @lru_cache(maxsize=1)
 def _load_aligner_model() -> Any:
     from mlx_audio.stt.utils import load_model  # type: ignore[import-untyped]
 
-    return load_model(ALIGNER_MODEL_ID)
+    model = load_model(ALIGNER_MODEL_ID)
+    install_fast_audio_encoder(model)
+    return model

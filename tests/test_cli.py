@@ -1733,6 +1733,7 @@ def install_fake_mlx(
 
     monkeypatch.setattr("voxis.audio._decode_mono_float32", fake_decode)
     monkeypatch.setattr("voxis.audio._ffmpeg_version", lambda: "7.1-test")
+    monkeypatch.setattr("voxis.asr.install_fast_audio_encoder", lambda model: None)
 
     default_asr_outputs = [[{"start": 0.0, "end": 0.5, "text": "Hello Claude Code", "language": language}]]
     asr_output_sets = asr_outputs or default_asr_outputs
