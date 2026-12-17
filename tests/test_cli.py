@@ -1914,3 +1914,27 @@ def test_explicit_language_skips_the_probe(tmp_path: Path, monkeypatch: MonkeyPa
     run = json.loads((out / "run.json").read_text(encoding="utf-8"))
     assert run["transcript"]["language_selection"] is None
     assert "language_policy" not in run["providers"]["asr"]
+
+
+def test_auto_language_pin_carries_into_the_degeneration_retry(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    install_fake_mlx(monkeypatch, real_language_probe=True, split_chunk_seconds=60.0)
+    capped_tokens = math.ceil(60.0 * asr.MAX_TOKENS_PER_SECOND)
+    # Calls: probe (written in Chinese characters), main pass that hits the token cap, retry.
+    batch_calls = _install_fake_batch_engine(
+        monkeypatch, texts=["我们聊一聊人工智能"], finish_order=[0], generation_tokens=[4, capped_tokens, 4]
+    )
+    monkeypatch.setenv("VOXIS_ASR_MAX_BATCH", "4")
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=60.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    probe, first, retry = batch_calls["decode_calls"]
+    assert batch_calls["unpinned_calls"] == [0]
+    assert probe["language"] is None
+    assert first["language"] == "zh"
+    assert first["max_tokens"] == [capped_tokens]
+    assert retry["language"] == "zh"
+    assert retry["system_prompt"] is None

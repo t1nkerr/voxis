@@ -69,14 +69,21 @@ _LATIN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
 ProgressCallback = Callable[[str, str, dict[str, Any]], None]
 
 
-def resolve_probe_language(probes: list[tuple[str, str]]) -> tuple[str | None, float | None]:
+def resolve_probe_language(
+    probes: list[tuple[str, str]], *, supported: frozenset[str] | None = None
+) -> tuple[str | None, float | None]:
     """Choose the file language from probe ``(detected language, text)`` pairs; returns (language, Chinese share).
 
-    A detected language other than Chinese or English that wins the label vote is kept (kanji alone must not turn
-    Japanese into Chinese). Otherwise Chinese wins once Chinese characters reach the minimum share of the probe's
-    Chinese characters plus Latin words, and the label vote decides the rest.
+    Only probes that wrote text vote, with a label in ``supported`` when given: mlx-audio labels output without a
+    language marker English, so a silent chunk must not count as an English vote. A detected language other than
+    Chinese or English that wins the label vote is kept (kanji alone must not turn Japanese into Chinese). Otherwise
+    Chinese wins once Chinese characters reach the minimum share of the probe's Chinese characters plus Latin words,
+    and the label vote decides the rest.
     """
-    labels = Counter(lang for lang, _ in probes if lang and lang.lower() != "none")
+    probes = [(lang, text) for lang, text in probes if text.strip()]
+    labels = Counter(
+        lang for lang, _ in probes if lang and lang.lower() != "none" and (supported is None or lang in supported)
+    )
     text = " ".join(text for _, text in probes)
     cjk = len(_CJK_CHAR.findall(text))
     latin = len(_LATIN_WORD.findall(text))
@@ -837,7 +844,8 @@ def _probe_language(
             )
             segment = output.segments[0] if output.segments else {}
             probes.append((str(segment.get("language", "")), str(segment.get("text", ""))))
-    language, share = resolve_probe_language(probes)
+    supported = getattr(getattr(model, "config", None), "support_languages", None)
+    language, share = resolve_probe_language(probes, supported=frozenset(supported) if supported else None)
     selection = {
         "policy_id": AUTO_LANGUAGE_POLICY_ID,
         "resolved_language": language,

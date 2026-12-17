@@ -22,10 +22,20 @@ from voxis import asr
         ([("Japanese", "今日は天気がいいですね"), ("Japanese", "東京に行きます")], "Japanese"),
         ([("None", ""), ("English", "Hello there")], "English"),
         ([("None", ""), ("", "")], None),
+        # Silent chunks come back with mlx-audio's fallback label English and no text; they must not outvote the
+        # one chunk that spoke.
+        ([("Japanese", "東京大学で研究しています"), ("English", ""), ("English", "  ")], "Japanese"),
+        ([("English", ""), ("English", " ")], None),
     ],
 )
 def test_resolve_probe_language(probes: list[tuple[str, str]], expected: str | None) -> None:
     assert asr.resolve_probe_language(probes)[0] == expected
+
+
+def test_resolve_probe_language_ignores_labels_the_model_does_not_support() -> None:
+    probes = [("Klingon", "nuqneH"), ("Klingon", "Qapla'"), ("English", "hello there")]
+    assert asr.resolve_probe_language(probes, supported=frozenset({"English", "Chinese"}))[0] == "English"
+    assert asr.resolve_probe_language([("Klingon", "nuqneH")], supported=frozenset({"English"}))[0] is None
 
 
 def test_resolve_probe_language_reports_chinese_share() -> None:

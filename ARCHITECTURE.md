@@ -66,7 +66,8 @@ Machine setup:
     `zh` when Chinese characters are at least 10% of that probe text (Chinese characters plus Latin words), else the
     most detected language (`en` for English). Qwen3-ASR's own language label is not trusted for this: it often
     labels code-switched Chinese speech English, and an English pin makes it translate the Chinese.
-    `run.json` records the decision under `transcript.language_selection`.
+    `run.json` records the decision under `transcript.language_selection`. The pinned code is also the language
+    passed to the forced aligner.
 - Alignment: local MLX Audio, `mlx-community/Qwen3-ForcedAligner-0.6B-8bit`.
   The aligner keeps only letters, digits and apostrophes; Voxis maps each aligned word back onto the ASR text so
   diarized turns keep the ASR punctuation, symbols and spacing within each ASR segment.
