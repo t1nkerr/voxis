@@ -340,6 +340,7 @@ def _write_debug(
                 "words": asr_result.words,
                 "alignment_errors": asr_result.alignment_errors,
                 "degeneration_retries": asr_result.degeneration_retries,
+                "language_selection": asr_result.language_selection,
             },
             ensure_ascii=False,
             indent=2,
@@ -508,6 +509,7 @@ def _run_receipt(
         },
         "transcript": {
             "language": asr_result.language,
+            "language_selection": asr_result.language_selection,
             "segment_count": len(asr_result.segments),
             "word_count": len(asr_result.words),
             "turn_count": len(turns),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 import unicodedata
 from collections import Counter
@@ -50,7 +51,44 @@ DEGENERATION_POLICY_ID = "asr_segment_degeneration_guard_v1"
 TRUNCATION_MIN_GAP_SECONDS = 120.0
 TRUNCATION_GAP_RATIO = 0.2
 PROFILE_ID = "qwen3_asr_forced_aligner_v2"
+# --language auto: Qwen3-ASR would otherwise detect the language on the first chunk and pin it for the whole file.
+# Pinning English on Chinese or Chinese-English speech makes it translate the Chinese into English (and loop), while
+# pinning Chinese on English speech costs little. Its detected language label is unreliable on code-switched speech
+# (mostly-Chinese chunks often come out labelled English), but the text it writes is not, so a short unpinned probe of
+# evenly spaced chunks decides: Chinese when Chinese characters make up enough of the probe text.
+AUTO_LANGUAGE_POLICY_ID = "asr_file_language_probe_v1"
+AUTO_LANGUAGE_PROBE_CHUNKS = 8
+AUTO_LANGUAGE_PROBE_MAX_TOKENS = 64
+AUTO_LANGUAGE_CHINESE_MIN_SHARE = 0.1
+# The probe reads Qwen3-ASR's language names, but the file is pinned with the CLI code. On code-switched speech a
+# "language Chinese" prompt still let Qwen3-ASR translate some Chinese into English, while "language zh" (what
+# --language zh has always sent) kept it, so Chinese and English pin as their codes; other languages keep the name.
+PROMPT_CODES = {"Chinese": "zh", "English": "en"}
+_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LATIN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
 ProgressCallback = Callable[[str, str, dict[str, Any]], None]
+
+
+def resolve_probe_language(probes: list[tuple[str, str]]) -> tuple[str | None, float | None]:
+    """Choose the file language from probe ``(detected language, text)`` pairs; returns (language, Chinese share).
+
+    A detected language other than Chinese or English that wins the label vote is kept (kanji alone must not turn
+    Japanese into Chinese). Otherwise Chinese wins once Chinese characters reach the minimum share of the probe's
+    Chinese characters plus Latin words, and the label vote decides the rest.
+    """
+    labels = Counter(lang for lang, _ in probes if lang and lang.lower() != "none")
+    text = " ".join(text for _, text in probes)
+    cjk = len(_CJK_CHAR.findall(text))
+    latin = len(_LATIN_WORD.findall(text))
+    share = cjk / (cjk + latin) if cjk + latin else None
+    if not labels:
+        return None, share
+    top = labels.most_common(1)[0][0]
+    if top not in {"Chinese", "English"}:
+        return top, share
+    if share is not None and share >= AUTO_LANGUAGE_CHINESE_MIN_SHARE:
+        return "Chinese", share
+    return top, share
 
 
 @dataclass(frozen=True)
@@ -67,6 +105,8 @@ class AsrResult:
     prompt_echo: PromptEchoResult
     prompt_echo_trimmed_segment_count: int
     degeneration_retries: list[dict[str, Any]]
+    # How --language auto chose the file language; None when the language was given.
+    language_selection: dict[str, Any] | None = None
 
 
 def transcribe_audio(
@@ -94,10 +134,15 @@ def transcribe_audio(
         asr_prompt_term_count=len(terms),
         max_batch=config.asr_max_batch,
     )
+    language_selection: dict[str, Any] | None = None
+    asr_language = language
     try:
+        if language == "auto":
+            resolved, language_selection = _probe_language(waveform, max_batch=config.asr_max_batch, progress=progress)
+            asr_language = PROMPT_CODES.get(resolved, resolved) if resolved else language
         asr_output = _generate_chunked_asr(
             waveform,
-            language=language,
+            language=asr_language,
             chunk_duration=CHUNK_DURATION_SECONDS,
             system_prompt=system_prompt,
             progress=progress,
@@ -146,7 +191,7 @@ def transcribe_audio(
         segments,
         capped_segment_indices=asr_output.capped_segment_indices,
         waveform=waveform,
-        language=language,
+        language=asr_language,
         progress=progress,
         max_batch=config.asr_max_batch,
     )
@@ -262,6 +307,7 @@ def transcribe_audio(
         prompt_echo=prompt_echo,
         prompt_echo_trimmed_segment_count=prompt_echo_trimmed_segment_count,
         degeneration_retries=degeneration_retries,
+        language_selection=language_selection,
     )
 
 
@@ -593,6 +639,14 @@ def profile_payload(
             "retry_count": degeneration_retry_count,
         },
     }
+    if language == "auto":
+        payload["language_policy"] = {
+            "policy_id": AUTO_LANGUAGE_POLICY_ID,
+            "probe_chunks": AUTO_LANGUAGE_PROBE_CHUNKS,
+            "probe_max_tokens": AUTO_LANGUAGE_PROBE_MAX_TOKENS,
+            "chinese_min_share": AUTO_LANGUAGE_CHINESE_MIN_SHARE,
+            "prompt_codes": PROMPT_CODES,
+        }
     if decode_engine is not None:
         # Batched decoding can round differently from the serial loop, so the engine is part of the profile.
         payload["decode"] = {
@@ -745,6 +799,61 @@ def _generate_chunked_asr(
                 )
             )
     return _ChunkedAsrOutput(segments=segments, capped_segment_indices=frozenset(capped), decode_engine=decode_engine)
+
+
+def _probe_language(
+    waveform: Any, *, max_batch: int, progress: ProgressCallback | None
+) -> tuple[str | None, dict[str, Any]]:
+    """Decode the start of up to ``AUTO_LANGUAGE_PROBE_CHUNKS`` evenly spaced chunks unpinned and pick the language."""
+    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import split_audio_into_chunks  # type: ignore[import-untyped]
+
+    from voxis import asr_batch
+
+    model = _load_asr_model()
+    chunks = split_audio_into_chunks(waveform, sr=SAMPLE_RATE_HZ, chunk_duration=CHUNK_DURATION_SECONDS)
+    picks = _probe_indices(len(chunks), AUTO_LANGUAGE_PROBE_CHUNKS)
+    started = time.monotonic()
+    probes: list[tuple[str, str]] = []
+    if max_batch > 1 and asr_batch.supports(model):
+        results = asr_batch.decode_chunks(
+            model,
+            [
+                asr_batch.ChunkRequest(audio=chunks[index][0], max_tokens=AUTO_LANGUAGE_PROBE_MAX_TOKENS)
+                for index in picks
+            ],
+            language=None,
+            system_prompt=None,
+            max_batch=max_batch,
+            pin_detected_language=False,
+        )
+        probes = [(result.language, result.text) for result in results]
+    else:
+        for index in picks:
+            output = model.generate(
+                chunks[index][0],
+                language=None,
+                chunk_duration=math.inf,
+                max_tokens=AUTO_LANGUAGE_PROBE_MAX_TOKENS,
+            )
+            segment = output.segments[0] if output.segments else {}
+            probes.append((str(segment.get("language", "")), str(segment.get("text", ""))))
+    language, share = resolve_probe_language(probes)
+    selection = {
+        "policy_id": AUTO_LANGUAGE_POLICY_ID,
+        "resolved_language": language,
+        "probe_chunk_indices": picks,
+        "probe_languages": dict(sorted(Counter(lang or "none" for lang, _ in probes).items())),
+        "chinese_share": round(share, 3) if share is not None else None,
+        "probe_seconds": round(time.monotonic() - started, 3),
+    }
+    _emit_progress(progress, "asr", "language_resolved", **selection)
+    return language, selection
+
+
+def _probe_indices(count: int, limit: int) -> list[int]:
+    if count <= limit:
+        return list(range(count))
+    return sorted({round(step * (count - 1) / (limit - 1)) for step in range(limit)})
 
 
 def _segments_text(segments: list[dict[str, Any]]) -> str:

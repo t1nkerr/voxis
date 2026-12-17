@@ -61,6 +61,12 @@ Machine setup:
     extracted terms (code default model `qwen3.8-flash`) when context and an LLM key are available. The combined
     capped bare word list is passed as Qwen3-ASR context. If ASR output echoes prompt terms as a contiguous tail,
     Voxis trims that tail before alignment. Prompt echo outside the tail fails the ASR stage.
+  - ASR runs in 60 s chunks with one language pinned for the whole file. `--language en|zh` pins that code. With
+    `--language auto`, Voxis first decodes the start of up to 8 evenly spaced chunks without a language and pins
+    `zh` when Chinese characters are at least 10% of that probe text (Chinese characters plus Latin words), else the
+    most detected language (`en` for English). Qwen3-ASR's own language label is not trusted for this: it often
+    labels code-switched Chinese speech English, and an English pin makes it translate the Chinese.
+    `run.json` records the decision under `transcript.language_selection`.
 - Alignment: local MLX Audio, `mlx-community/Qwen3-ForcedAligner-0.6B-8bit`.
   The aligner keeps only letters, digits and apostrophes; Voxis maps each aligned word back onto the ASR text so
   diarized turns keep the ASR punctuation, symbols and spacing within each ASR segment.

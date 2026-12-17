@@ -251,3 +251,23 @@ def test_auto_language_gate_holds_other_chunks_until_first_chunk_detects(
     assert (results[0].text, results[0].language) == (text, language)
     for result, tokens in zip(results[1:], expected[1:], strict=True):
         assert (result.text, result.language) == (model._tokenizer.decode(tokens), detected)
+
+
+@pytest.mark.usefixtures("small_engine")
+def test_unpinned_decoding_lets_every_chunk_detect_its_own_language() -> None:
+    model = FakeAsrModel()
+    audios = [chunk_audio(chunk, frames) for chunk, frames, _ in JOBS[:5]]
+    caps = [cap for _, _, cap in JOBS[:5]]
+    expected = [reference_decode(model, audio, None, cap) for audio, cap in zip(audios, caps, strict=True)]
+
+    results = asr_batch.decode_chunks(
+        model,
+        [asr_batch.ChunkRequest(audio=audio, max_tokens=cap) for audio, cap in zip(audios, caps, strict=True)],
+        language=None,
+        system_prompt=None,
+        max_batch=3,
+        pin_detected_language=False,
+    )
+
+    for result, tokens in zip(results, expected, strict=True):
+        assert (result.text, result.language) == expected_text(model, tokens, None)

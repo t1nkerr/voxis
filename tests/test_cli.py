@@ -88,6 +88,7 @@ def test_transcribe_writes_phase_one_outputs(
         ("load_audio", "started"),
         ("load_audio", "done"),
         ("asr", "started"),
+        ("asr", "language_resolved"),
         ("asr", "chunk_done"),
         ("asr", "done"),
         ("alignment", "started"),
@@ -97,10 +98,11 @@ def test_transcribe_writes_phase_one_outputs(
         ("run", "done"),
     ]
     assert progress[2]["duration_seconds"] == 1.0
-    assert progress[4]["chunk_count"] == 1
-    assert progress[4]["token_cap_hit"] is False
-    assert progress[5]["segment_count"] == 1
-    assert progress[7]["word_count"] == 1
+    assert progress[4]["resolved_language"] == "English"
+    assert progress[5]["chunk_count"] == 1
+    assert progress[5]["token_cap_hit"] is False
+    assert progress[6]["segment_count"] == 1
+    assert progress[8]["word_count"] == 1
     stderr = capsys.readouterr().err
     assert "voxis asr started" in stderr
     assert "voxis run done" in stderr
@@ -517,7 +519,7 @@ def test_clean_segment_retry_replaces_only_suspect_span_with_absolute_timestamps
     assert run["providers"]["asr"]["degeneration_guard"]["retry_count"] == 1
 
 
-def test_first_pass_caps_tokens_per_chunk_offsets_segments_and_pins_detected_language(
+def test_first_pass_caps_tokens_per_chunk_offsets_segments_and_pins_probed_language(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     calls = install_fake_mlx(
@@ -540,7 +542,10 @@ def test_first_pass_caps_tokens_per_chunk_offsets_segments_and_pins_detected_lan
         math.ceil(30.0 * asr.MAX_TOKENS_PER_SECOND),
     ]
     assert all(call["chunk_duration"] == math.inf for call in calls["asr_calls"])
-    assert [call["language"] for call in calls["asr_calls"]] == [None, "English"]
+    # --language auto pins the probed file language, as its CLI code, on every chunk instead of letting the first
+    # chunk decide.
+    assert len(calls["probe_calls"]) == 1
+    assert [call["language"] for call in calls["asr_calls"]] == ["en", "en"]
     debug = json.loads((out / "_debug" / "asr_segments.json").read_text(encoding="utf-8"))
     assert [(segment["start"], segment["end"]) for segment in debug["segments"]] == [(0.0, 60.0), (60.0, 90.0)]
     progress = [
@@ -571,8 +576,11 @@ def _install_fake_batch_engine(
         language: str | None,
         system_prompt: str | None,
         max_batch: int,
-        on_done: Any,
+        on_done: Any = None,
+        pin_detected_language: bool = True,
     ) -> list[asr_batch.ChunkDecode]:
+        if not pin_detected_language:
+            calls.setdefault("unpinned_calls", []).append(len(calls.get("decode_calls", [])))
         calls.setdefault("decode_calls", []).append(
             {
                 "language": language,
@@ -596,7 +604,8 @@ def _install_fake_batch_engine(
             for index, request in enumerate(requests)
         ]
         for index in finish_order if len(finish_order) == len(results) else range(len(results)):
-            on_done(results[index])
+            if on_done is not None:
+                on_done(results[index])
         return results
 
     monkeypatch.setattr(asr_batch, "supports", lambda model: True)
@@ -622,7 +631,7 @@ def test_batched_asr_assembles_chunks_in_audio_order_and_records_engine(
     assert "asr_calls" not in calls
     assert batch_calls["decode_calls"] == [
         {
-            "language": None,
+            "language": "en",
             "system_prompt": batch_calls["decode_calls"][0]["system_prompt"],
             "max_batch": 4,
             "max_tokens": [math.ceil(60.0 * asr.MAX_TOKENS_PER_SECOND), math.ceil(30.0 * asr.MAX_TOKENS_PER_SECOND)],
@@ -1721,6 +1730,7 @@ def install_fake_mlx(
     asr_generation_tokens: list[int] | None = None,
     split_chunk_seconds: float | None = None,
     split_plans: list[list[float]] | None = None,
+    real_language_probe: bool = False,
 ) -> dict[str, Any]:
     asr._load_asr_model.cache_clear()
     asr._load_aligner_model.cache_clear()
@@ -1734,6 +1744,20 @@ def install_fake_mlx(
     monkeypatch.setattr("voxis.audio._decode_mono_float32", fake_decode)
     monkeypatch.setattr("voxis.audio._ffmpeg_version", lambda: "7.1-test")
     monkeypatch.setattr("voxis.asr.install_fast_audio_encoder", lambda model: None)
+
+    if not real_language_probe:
+        # The auto-language probe has its own tests; here it resolves to the fake model's language so call counts,
+        # split plans and ASR outputs below stay those of the transcription pass.
+        def fake_probe_language(
+            waveform: object, *, max_batch: int, progress: Any
+        ) -> tuple[str | None, dict[str, Any]]:
+            selection = {"policy_id": asr.AUTO_LANGUAGE_POLICY_ID, "resolved_language": language}
+            calls.setdefault("probe_calls", []).append({"max_batch": max_batch})
+            if progress is not None:
+                progress("asr", "language_resolved", selection)
+            return language, selection
+
+        monkeypatch.setattr("voxis.asr._probe_language", fake_probe_language)
 
     default_asr_outputs = [[{"start": 0.0, "end": 0.5, "text": "Hello Claude Code", "language": language}]]
     asr_output_sets = asr_outputs or default_asr_outputs
@@ -1819,3 +1843,74 @@ def _fake_loaded_audio(tmp_path: Path, *, duration_seconds: float) -> Any:
         )
 
     return load
+
+
+def test_auto_language_probe_pins_chinese_when_english_labelled_chunks_write_chinese(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    calls = install_fake_mlx(
+        monkeypatch,
+        real_language_probe=True,
+        asr_outputs=[
+            # Probe: the model labels both chunks English, but writes the second in Chinese characters.
+            [{"start": 0.0, "end": 60.0, "text": "Okay, so let's talk about it.", "language": "English"}],
+            [{"start": 0.0, "end": 30.0, "text": "人工智能在某一些领域已经做得更好", "language": "English"}],
+            [{"start": 0.0, "end": 60.0, "text": "我们聊一聊 technology", "language": "Chinese"}],
+            [{"start": 0.0, "end": 30.0, "text": "人工智能在某一些领域已经做得更好", "language": "Chinese"}],
+        ],
+        split_chunk_seconds=60.0,
+    )
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=90.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    probe, main_pass = calls["asr_calls"][:2], calls["asr_calls"][2:]
+    assert [(call["language"], call["max_tokens"]) for call in probe] == [
+        (None, asr.AUTO_LANGUAGE_PROBE_MAX_TOKENS)
+    ] * 2
+    assert [call["language"] for call in main_pass] == ["zh", "zh"]
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    selection = run["transcript"]["language_selection"]
+    assert selection["resolved_language"] == "Chinese"
+    assert selection["probe_languages"] == {"English": 2}
+    assert run["transcript"]["language"] == "Chinese"
+    assert run["providers"]["asr"]["language_policy"]["policy_id"] == asr.AUTO_LANGUAGE_POLICY_ID
+
+
+def test_auto_language_probe_runs_unpinned_through_the_batch_engine(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    install_fake_mlx(monkeypatch, real_language_probe=True, split_chunk_seconds=60.0)
+    batch_calls = _install_fake_batch_engine(
+        monkeypatch, texts=["so 我们聊一聊人工智能", "在某一些领域"], finish_order=[0, 1]
+    )
+    monkeypatch.setenv("VOXIS_ASR_MAX_BATCH", "4")
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=90.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    probe, main_pass = batch_calls["decode_calls"]
+    assert batch_calls["unpinned_calls"] == [0]
+    assert probe["language"] is None
+    assert probe["system_prompt"] is None
+    assert probe["max_tokens"] == [asr.AUTO_LANGUAGE_PROBE_MAX_TOKENS] * 2
+    assert main_pass["language"] == "zh"
+
+
+def test_explicit_language_skips_the_probe(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    calls = install_fake_mlx(monkeypatch, real_language_probe=True)
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=1.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--language", "zh"]) == 0
+
+    assert [call["language"] for call in calls["asr_calls"]] == ["zh"]
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    assert run["transcript"]["language_selection"] is None
+    assert "language_policy" not in run["providers"]["asr"]

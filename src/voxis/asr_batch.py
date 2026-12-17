@@ -94,12 +94,14 @@ def decode_chunks(
     system_prompt: str | None,
     max_batch: int,
     on_done: Callable[[ChunkDecode], None] | None = None,
+    pin_detected_language: bool = True,
 ) -> list[ChunkDecode]:
     """Decode every request; results are returned in request order, ``on_done`` fires in completion order.
 
-    With ``language=None`` the first chunk detects the language, as in mlx-audio's chunk loop: it decodes alone
-    until it emits the ``<asr_text>`` marker (or finishes), and the detected language is then pinned in the prompt
-    of every other chunk.
+    With ``language=None`` and ``pin_detected_language`` the first chunk detects the language, as in mlx-audio's
+    chunk loop: it decodes alone until it emits the ``<asr_text>`` marker (or finishes), and the detected language is
+    then pinned in the prompt of every other chunk. With ``pin_detected_language=False`` every chunk detects its own
+    language and nothing is pinned.
     """
     import mlx.core as mx
 
@@ -114,7 +116,10 @@ def decode_chunks(
     previous_cache_limit = mx.set_cache_limit(BUFFER_CACHE_LIMIT_BYTES)
     try:
         evicted = engine.run(
-            jobs, max_batch=max_batch, long_row_tokens=LONG_ROW_TOKENS, detect_language=language is None
+            jobs,
+            max_batch=max_batch,
+            long_row_tokens=LONG_ROW_TOKENS,
+            detect_language=language is None and pin_detected_language,
         )
         if evicted:
             # Finish long chunks in a batch sized so the pool stays within the first pass's memory.
