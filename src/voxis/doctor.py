@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import platform
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +36,7 @@ def run_doctor(*, require_diarize: bool = False, stream: TextIO = sys.stdout) ->
         ),
         _executable_check("ffmpeg", required=True),
         _executable_check("ffprobe", required=True),
-        _executable_check("fluidaudio", required=require_diarize),
+        _fluidaudio_check(required=require_diarize),
         DoctorCheck(
             name="LLM API key",
             ready=config.llm_api_key is not None,
@@ -64,3 +65,27 @@ def _executable_check(name: str, *, required: bool) -> DoctorCheck:
         detail=str(Path(path).resolve()) if path is not None else "not found on PATH",
         required=required,
     )
+
+
+FLUIDAUDIO_PROBE_TIMEOUT_SECONDS = 20
+FLUIDAUDIO_UPGRADE_HINT = (
+    "this FluidAudio CLI has no `nemotron3-diarize` command; rebuild it with ./scripts/install.sh --with-diarize"
+)
+
+
+def _fluidaudio_check(*, required: bool) -> DoctorCheck:
+    check = _executable_check("fluidaudio", required=required)
+    if not check.ready:
+        return check
+    try:
+        probe = subprocess.run(
+            ["fluidaudio", "nemotron3-diarize", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=FLUIDAUDIO_PROBE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return DoctorCheck("fluidaudio", False, f"{check.detail} (probe failed: {type(exc).__name__})", required)
+    if probe.returncode != 0 or "Nemotron 3" not in probe.stdout + probe.stderr:
+        return DoctorCheck("fluidaudio", False, f"{check.detail} ({FLUIDAUDIO_UPGRADE_HINT})", required)
+    return check

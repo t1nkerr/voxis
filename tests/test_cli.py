@@ -76,7 +76,7 @@ def test_transcribe_writes_phase_one_outputs(
     }
     assert run["providers"]["alignment"]["device"]["selected"] == "Device(gpu, 0)"
     assert run["providers"]["diarization"]["enabled"] is False
-    assert run["providers"]["diarization"]["backend"] == "sortformer"
+    assert run["providers"]["diarization"]["backend"] == "nemotron3"
     assert run["providers"]["diarization"]["status"] == "disabled"
     assert (out / "_debug").is_dir()
     assert (out / "_debug" / "asr_segments.json").exists()
@@ -1066,7 +1066,7 @@ def test_diarize_writes_speaker_turns(tmp_path: Path, monkeypatch: MonkeyPatch) 
     assert "[00:00:00] SPEAKER_00: Hello" in transcript
     assert "[00:00:00] SPEAKER_01: world" in transcript
     assert run["providers"]["diarization"]["enabled"] is True
-    assert run["providers"]["diarization"]["backend"] == "sortformer"
+    assert run["providers"]["diarization"]["backend"] == "nemotron3"
     assert run["providers"]["diarization"]["status"] == "succeeded"
     assert run["providers"]["diarization"]["span_count"] == 2
     assert run["providers"]["diarization"]["turn_count"] == 2
@@ -1074,7 +1074,7 @@ def test_diarize_writes_speaker_turns(tmp_path: Path, monkeypatch: MonkeyPatch) 
     assert run["providers"]["speaker_map"]["status"] == "skipped_no_llm_key"
     assert run["providers"]["speaker_map"]["evidence_mode"] == "probe_only"
     assert run["transcript"]["turn_count"] == 2
-    assert diarization["backend"] == "sortformer"
+    assert diarization["backend"] == "nemotron3"
     assert len(diarization["spans"]) == 2
     assert len(diarization["turns"]) == 2
     assert diarization["policy"]["policy_id"] == "sortformer_language_boundary_policy_v1"

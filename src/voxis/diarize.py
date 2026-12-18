@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 import signal
@@ -18,13 +17,14 @@ import numpy as np
 
 from voxis.audio import LoadedAudio
 from voxis.diarization_types import DiarizeSpan
+from voxis.diarize_refine import EMBEDDING_MODEL_ID, RefinementCancelled, refine_speakers
 
-DIARIZATION_BACKEND_ID = "sortformer"
-DIARIZATION_MODEL_ID = "FluidAudio Sortformer high-context"
+DIARIZATION_BACKEND_ID = "nemotron3"
+DIARIZER_VARIANT = "offline"
+DIARIZATION_MODEL_ID = f"FluidAudio Nemotron 3 Diarization ({DIARIZER_VARIANT}) + {EMBEDDING_MODEL_ID} refinement"
 SORTFORMER_EXECUTABLE = "fluidaudio"
-SORTFORMER_CONFIG = "high"
 SORTFORMER_INSTALL_HINT = (
-    "Sortformer executable not found. Install the FluidAudio CLI as `fluidaudio` on PATH "
+    "Diarizer executable not found. Install the FluidAudio CLI as `fluidaudio` on PATH "
     "(see https://github.com/t1nkerr/voxis#diarization-setup), then verify with `which fluidaudio`."
 )
 SORTFORMER_TIMEOUT_SECONDS = 3600
@@ -36,7 +36,7 @@ SORTFORMER_SPEAKER_RE = re.compile(r"(?:speaker\s*)?(\d+)$", re.IGNORECASE)
 
 
 class DiarizationCancelled(RuntimeError):
-    """Sortformer was stopped because the caller no longer needs its result."""
+    """Diarization was stopped because the caller no longer needs its result."""
 
 
 @dataclass(frozen=True)
@@ -51,36 +51,45 @@ class DiarizationResult:
 
 
 def diarize_audio(audio: LoadedAudio, *, cancel: threading.Event | None = None) -> DiarizationResult:
-    """Run the production Sortformer diarizer and normalize spans.
+    """Run the production diarizer: FluidAudio Nemotron 3 (offline) then speaker-embedding refinement.
 
-    This is intentionally a clean Sortformer path with no alternate
-    diarization backend in the active production flow. Setting ``cancel`` kills Sortformer and raises
-    DiarizationCancelled.
+    Setting ``cancel`` kills the diarizer process (or stops refinement) and raises DiarizationCancelled.
     """
 
     executable = SORTFORMER_EXECUTABLE
     if shutil.which(executable) is None:
         raise RuntimeError(SORTFORMER_INSTALL_HINT)
 
-    with tempfile.TemporaryDirectory(prefix="voxis-sortformer-") as tmp:
-        wav_path = Path(tmp) / "sortformer_input.wav"
-        raw_path = Path(tmp) / "sortformer_raw.json"
+    with tempfile.TemporaryDirectory(prefix="voxis-diarize-") as tmp:
+        wav_path = Path(tmp) / "diarizer_input.wav"
+        raw_path = Path(tmp) / "diarizer_raw.rttm"
         command = _sortformer_command(wav_path, raw_path)
         _raise_if_cancelled(cancel, command)
         _write_sortformer_wav(audio, wav_path)
         _raise_if_cancelled(cancel, command)
         started = time.perf_counter()
         completed = _run_sortformer(command, cancel=cancel)
-        runtime_seconds = time.perf_counter() - started
         if completed.returncode != 0:
             stderr = completed.stderr.strip() or completed.stdout.strip()
-            raise RuntimeError(f"Sortformer failed with exit code {completed.returncode}: {stderr[:1000]}")
+            raise RuntimeError(f"Diarizer failed with exit code {completed.returncode}: {stderr[:1000]}")
         if not raw_path.exists():
-            raise RuntimeError(f"Sortformer did not write expected output: {raw_path}")
+            raise RuntimeError(f"Diarizer did not write expected output: {raw_path}")
+        local_spans = _parse_rttm_spans(raw_path.read_text(encoding="utf-8"))
 
-        raw_payload = json.loads(raw_path.read_text(encoding="utf-8"))
-
-    spans = _parse_sortformer_spans(raw_payload)
+    try:
+        refinement = refine_speakers(local_spans, audio.waveform, cancel=cancel)
+    except RefinementCancelled as exc:
+        raise DiarizationCancelled(str(exc)) from exc
+    runtime_seconds = time.perf_counter() - started
+    spans = _renumber_speakers(refinement.spans)
+    raw_payload = {
+        "local_segment_count": len(local_spans),
+        "local_speaker_count": len({span.speaker for span in local_spans}),
+        "refined_speaker_count": len({span.speaker for span in spans}),
+        "refinement_actions": refinement.actions,
+        "refinement_piece_count": refinement.piece_count,
+        "refinement_embedded_piece_count": refinement.embedded_piece_count,
+    }
     return DiarizationResult(
         backend=DIARIZATION_BACKEND_ID,
         model=DIARIZATION_MODEL_ID,
@@ -93,7 +102,7 @@ def diarize_audio(audio: LoadedAudio, *, cancel: threading.Event | None = None) 
             "stderr": completed.stderr.strip(),
             "stdout": completed.stdout.strip(),
         },
-        raw_payload=_raw_payload_summary(raw_payload),
+        raw_payload=raw_payload,
     )
 
 
@@ -119,7 +128,7 @@ def _run_sortformer(command: list[str], *, cancel: threading.Event | None) -> su
                 _raise_if_cancelled(cancel, command)
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
-                        f"Sortformer timed out after {SORTFORMER_TIMEOUT_SECONDS} seconds: {command[0]}"
+                        f"Diarizer timed out after {SORTFORMER_TIMEOUT_SECONDS} seconds: {command[0]}"
                     ) from None
     finally:
         # Not returncode: an interrupted communicate() can reap a leader that exited while its children run on.
@@ -147,19 +156,45 @@ def _kill_process_group(process: subprocess.Popen[str]) -> None:
 
 def _raise_if_cancelled(cancel: threading.Event | None, command: list[str]) -> None:
     if cancel is not None and cancel.is_set():
-        raise DiarizationCancelled(f"Sortformer was cancelled: {command[0]}")
+        raise DiarizationCancelled(f"Diarizer was cancelled: {command[0]}")
 
 
 def _sortformer_command(audio_path: Path, output_path: Path) -> list[str]:
     return [
         SORTFORMER_EXECUTABLE,
-        "sortformer",
+        "nemotron3-diarize",
         str(audio_path),
+        "--variant",
+        DIARIZER_VARIANT,
         "--output",
         str(output_path),
-        "--config",
-        SORTFORMER_CONFIG,
     ]
+
+
+def _parse_rttm_spans(text: str) -> list[DiarizeSpan]:
+    remap: dict[str, str] = {}
+    spans: list[DiarizeSpan] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        fields = line.split()
+        if not fields or fields[0] != "SPEAKER":
+            continue
+        if len(fields) < 8:
+            raise ValueError(f"RTTM line {line_number} has {len(fields)} fields; expected at least 8")
+        start, duration = float(fields[3]), float(fields[4])
+        if duration <= 0:
+            continue
+        speaker = _normalize_sortformer_speaker(fields[7], remap)
+        spans.append(DiarizeSpan(start=start, end=start + duration, speaker=speaker))
+    return sorted(spans, key=lambda span: (span.start, span.end, span.speaker))
+
+
+def _renumber_speakers(spans: list[DiarizeSpan]) -> list[DiarizeSpan]:
+    """Name speakers SPEAKER_00, SPEAKER_01, ... in order of first appearance."""
+    ordered = sorted(spans, key=lambda span: (span.start, span.end, span.speaker))
+    names: dict[str, str] = {}
+    for span in ordered:
+        names.setdefault(span.speaker, f"SPEAKER_{len(names):02d}")
+    return [DiarizeSpan(start=span.start, end=span.end, speaker=names[span.speaker]) for span in ordered]
 
 
 def _write_sortformer_wav(audio: LoadedAudio, path: Path) -> None:
@@ -173,47 +208,6 @@ def _write_sortformer_wav(audio: LoadedAudio, path: Path) -> None:
         wav.writeframes(pcm.tobytes())
 
 
-def _parse_sortformer_spans(payload: Any) -> list[DiarizeSpan]:
-    segments = payload.get("segments") if isinstance(payload, dict) else payload
-    if not isinstance(segments, list):
-        raise ValueError("Sortformer output must be a list or an object with a segments list")
-
-    speaker_remap: dict[str, str] = {}
-    spans: list[DiarizeSpan] = []
-    for index, item in enumerate(segments):
-        if not isinstance(item, dict):
-            raise ValueError(f"Sortformer segment {index} must be an object")
-        start = _first_number(item, ("startTimeSeconds", "start_time", "startTime", "start"), index)
-        end = _first_number(item, ("endTimeSeconds", "end_time", "endTime", "end"), index)
-        if end <= start:
-            continue
-        raw_speaker = _raw_sortformer_speaker(item, index)
-        speaker = _normalize_sortformer_speaker(raw_speaker, speaker_remap)
-        spans.append(DiarizeSpan(start=start, end=end, speaker=speaker))
-    return sorted(spans, key=lambda span: (span.start, span.end, span.speaker))
-
-
-def _first_number(item: dict[str, Any], keys: tuple[str, ...], index: int) -> float:
-    for key in keys:
-        value = item.get(key)
-        if isinstance(value, int | float):
-            return float(value)
-    raise ValueError(f"Sortformer segment {index} is missing numeric start/end fields")
-
-
-def _raw_sortformer_speaker(item: dict[str, Any], index: int) -> str:
-    value = item.get("speakerIndex")
-    if isinstance(value, int):
-        return str(value)
-    for key in ("speakerId", "speaker_id", "speakerLabel", "speaker"):
-        value = item.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        if isinstance(value, int):
-            return str(value)
-    return str(index)
-
-
 def _normalize_sortformer_speaker(raw_speaker: str, remap: dict[str, str]) -> str:
     match = SORTFORMER_SPEAKER_RE.search(raw_speaker.strip())
     if match:
@@ -221,16 +215,3 @@ def _normalize_sortformer_speaker(raw_speaker: str, remap: dict[str, str]) -> st
     if raw_speaker not in remap:
         remap[raw_speaker] = f"SPEAKER_{len(remap):02d}"
     return remap[raw_speaker]
-
-
-def _raw_payload_summary(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        return {"segment_count": len(payload) if isinstance(payload, list) else None}
-    return {
-        "audio_file": payload.get("audioFile"),
-        "duration_seconds": payload.get("durationSeconds"),
-        "frame_duration_seconds": payload.get("frameDurationSeconds"),
-        "processing_time_seconds": payload.get("processingTimeSeconds"),
-        "rtfx": payload.get("rtfx"),
-        "segment_count": payload.get("segmentCount") or len(payload.get("segments", [])),
-    }

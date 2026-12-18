@@ -27,9 +27,10 @@ from voxis.diarize import (
     DIARIZATION_MODEL_ID,
     DiarizationCancelled,
     DiarizationResult,
-    SORTFORMER_CONFIG,
+    DIARIZER_VARIANT,
     diarize_audio,
 )
+from voxis.diarize_refine import prefetch_embedding_model
 from voxis.diarization_types import (
     Turn,
     format_timestamp,
@@ -262,7 +263,10 @@ def _run_asr_and_diarization(
             ),
             None,
         )
-    # Sortformer is a separate process that only partly competes with MLX for the GPU, so it runs during ASR and
+    # Fetch the speaker-embedding model here, where an interrupt stops it, so the cancellable diarization worker
+    # below never blocks on a download.
+    prefetch_embedding_model()
+    # The diarizer is a separate process that only partly competes with MLX for the GPU, so it runs during ASR and
     # alignment rather than after them. A failed ASR stops it; a failed diarization is reported once ASR finishes.
     cancel = threading.Event()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="voxis-diarize") as pool:
@@ -490,7 +494,7 @@ def _run_receipt(
                 "policy_changed_word_count": (
                     policy_result.audit["changed_word_count"] if policy_result is not None else 0
                 ),
-                "sortformer_config": SORTFORMER_CONFIG,
+                "diarizer_variant": DIARIZER_VARIANT,
             },
             "speaker_map": speaker_map_provider_payload(speaker_map_result, enabled=options.diarize),
             "polish": {

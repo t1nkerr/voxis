@@ -48,7 +48,7 @@ def test_install_script_with_diarize_builds_pinned_fluidaudio_into_tool_bin(tmp_
     assert completed.returncode == 0, completed.stderr
     assert (tool_bin / "fluidaudio").exists()
     assert (tool_bin / "ESpeakNG.framework").is_dir()
-    assert "clone --depth 1 --branch v0.9.1" in log.read_text(encoding="utf-8")
+    assert "clone --depth 1 --branch v0.18.7" in log.read_text(encoding="utf-8")
     assert "doctor --require-diarize" in log.read_text(encoding="utf-8")
 
 

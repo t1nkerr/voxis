@@ -24,7 +24,7 @@ Optional:
 - `--context`: title, show notes, speaker names and roles, source name, or glossary terms. Speaker names and
   roles improve LLM mapping of anonymous diarization labels to real people.
 - `--language`: ASR language hint. Default is `auto`.
-- `--diarize`: enable Sortformer diarization and timestamped speaker turns with anonymous labels. Context is
+- `--diarize`: enable speaker diarization and timestamped speaker turns with anonymous labels. Context is
   not required for diarization itself.
 - `--polish`: enable LLM transcript polish. Allowed only with `--diarize`. Requires `VOXIS_LLM_API_KEY` (or `BAILIAN_API_KEY`).
 - `--debug`: write debug files.
@@ -71,8 +71,12 @@ Machine setup:
 - Alignment: local MLX Audio, `mlx-community/Qwen3-ForcedAligner-0.6B-8bit`.
   The aligner keeps only letters, digits and apostrophes; Voxis maps each aligned word back onto the ASR text so
   diarized turns keep the ASR punctuation, symbols and spacing within each ASR segment.
-- Diarization: FluidAudio Sortformer high-context, invoked as `fluidaudio sortformer --config high`.
-- Sortformer word policy: largest-overlap assignment plus language-profiled boundary repair.
+- Diarization: FluidAudio Nemotron 3 Diarization, invoked as `fluidaudio nemotron3-diarize <wav> --variant offline
+  --output <rttm>` (up to 8 local speakers), then speaker-embedding refinement (`voxis.diarize_refine`): the
+  3D-Speaker CAM++ zh/en model (ONNX via sherpa-onnx, pinned Hugging Face revision and SHA-256) embeds ~8 s pieces of
+  each local turn; a label whose pieces form two clearly different voices is split, and labels with near-identical
+  voices that are almost never active together are merged. Speakers are then numbered by first appearance.
+- Word policy: largest-overlap assignment plus language-profiled boundary repair.
   FluidAudio receives no language setting. With `--language auto`, Voxis reads ASR segment language metadata
   and chooses the English or Chinese post-assignment policy profile. Explicit `--language en|zh` overrides
   ASR-detected language for both ASR and policy routing.

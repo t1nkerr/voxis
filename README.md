@@ -86,8 +86,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full input/output contract.
 
 ## Diarization setup
 
-`--diarize` uses the [FluidAudio](https://github.com/FluidInference/FluidAudio) Sortformer
-CLI installed as `fluidaudio` on `PATH`. The supported installer pins the tested FluidAudio
+`--diarize` uses the [FluidAudio](https://github.com/FluidInference/FluidAudio) CLI installed as
+`fluidaudio` on `PATH` to run NVIDIA's Nemotron 3 Diarization model (up to 8 speakers), then refines its speaker
+labels with a CAM++ speaker-embedding model that Voxis downloads from Hugging Face on first use. The supported installer pins the tested FluidAudio
 version, builds it, and places it beside the global `voxis` command:
 
 ```bash

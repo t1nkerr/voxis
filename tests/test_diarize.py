@@ -13,11 +13,13 @@ import pytest
 from voxis.audio import LoadedAudio
 from voxis.diarize import (
     DiarizationCancelled,
-    _parse_sortformer_spans,
+    _parse_rttm_spans,
+    _renumber_speakers,
     _run_sortformer,
     _sortformer_command,
     diarize_audio,
 )
+from voxis.diarize_refine import RefinementResult
 from voxis.diarization_types import DiarizeSpan, Turn, format_timestamp, spans_payload, turns_payload
 
 
@@ -35,24 +37,12 @@ def test_diarization_payload_helpers_preserve_debug_json_contract() -> None:
     ]
 
 
-def test_parse_sortformer_spans_normalizes_speaker_indices() -> None:
-    spans = _parse_sortformer_spans(
-        {
-            "segments": [
-                {
-                    "startTimeSeconds": 1.0,
-                    "endTimeSeconds": 2.0,
-                    "speaker": "Speaker 3",
-                    "speakerIndex": 3,
-                },
-                {
-                    "startTimeSeconds": 0.0,
-                    "endTimeSeconds": 0.5,
-                    "speaker": "Speaker 1",
-                    "speakerIndex": 1,
-                },
-            ]
-        }
+def test_parse_rttm_spans_normalizes_speakers_and_skips_empty_segments() -> None:
+    spans = _parse_rttm_spans(
+        "SPEAKER f 1 1.000 1.000 <NA> <NA> speaker_3 <NA> <NA>\n"
+        "SPEAKER f 1 0.000 0.500 <NA> <NA> speaker_1 <NA> <NA>\n"
+        "SPEAKER f 1 2.000 0.000 <NA> <NA> speaker_1 <NA> <NA>\n"
+        "\n"
     )
 
     assert [(span.start, span.end, span.speaker) for span in spans] == [
@@ -61,25 +51,46 @@ def test_parse_sortformer_spans_normalizes_speaker_indices() -> None:
     ]
 
 
-def test_sortformer_command_uses_hardcoded_production_config() -> None:
-    command = _sortformer_command(Path("audio.mp3"), Path("out.json"))
+def test_parse_rttm_spans_rejects_truncated_lines() -> None:
+    with pytest.raises(ValueError, match="RTTM line 1"):
+        _parse_rttm_spans("SPEAKER f 1 0.0 1.0\n")
 
-    assert command == [
-        "fluidaudio",
-        "sortformer",
-        "audio.mp3",
-        "--output",
-        "out.json",
-        "--config",
-        "high",
+
+def test_renumber_speakers_orders_by_first_appearance() -> None:
+    spans = _renumber_speakers(
+        [
+            DiarizeSpan(start=5.0, end=6.0, speaker="SPEAKER_00s0"),
+            DiarizeSpan(start=0.0, end=1.0, speaker="SPEAKER_03"),
+            DiarizeSpan(start=2.0, end=3.0, speaker="SPEAKER_00"),
+        ]
+    )
+
+    assert [(span.start, span.speaker) for span in spans] == [
+        (0.0, "SPEAKER_00"),
+        (2.0, "SPEAKER_01"),
+        (5.0, "SPEAKER_02"),
     ]
 
 
-def test_diarize_audio_runs_sortformer_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_diarizer_command_uses_hardcoded_production_config() -> None:
+    command = _sortformer_command(Path("audio.wav"), Path("out.rttm"))
+
+    assert command == [
+        "fluidaudio",
+        "nemotron3-diarize",
+        "audio.wav",
+        "--variant",
+        "offline",
+        "--output",
+        "out.rttm",
+    ]
+
+
+def test_diarize_audio_runs_diarizer_executable_and_refines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     executable = tmp_path / "fluidaudio"
     executable.write_text(
         """#!/bin/sh
-printf '%s\n' '{"segments":[{"startTimeSeconds":0.0,"endTimeSeconds":1.25,"speakerIndex":1}]}' > "$4"
+printf '%s\n' 'SPEAKER x 1 0.000 1.250 <NA> <NA> speaker_1 <NA> <NA>' > "$6"
 echo runner-ok
 """,
         encoding="utf-8",
@@ -95,15 +106,30 @@ echo runner-ok
         duration_s=1.25,
     )
 
+    seen: list[list[DiarizeSpan]] = []
+
+    def fake_refine(spans, waveform, *, cancel=None):
+        seen.append(spans)
+        return RefinementResult(
+            spans=[DiarizeSpan(start=s.start, end=s.end, speaker="merged") for s in spans],
+            actions=["merge x->y"],
+            piece_count=1,
+            embedded_piece_count=0,
+        )
+
+    monkeypatch.setattr("voxis.diarize.refine_speakers", fake_refine)
+
     result = diarize_audio(audio)
 
-    assert [(span.start, span.end, span.speaker) for span in result.spans] == [(0.0, 1.25, "SPEAKER_01")]
-    assert result.command[:2] == ["fluidaudio", "sortformer"]
-    assert result.command[2].endswith("/sortformer_input.wav")
+    assert [(s.start, s.end, s.speaker) for s in seen[0]] == [(0.0, 1.25, "SPEAKER_01")]
+    assert [(span.start, span.end, span.speaker) for span in result.spans] == [(0.0, 1.25, "SPEAKER_00")]
+    assert result.command[:2] == ["fluidaudio", "nemotron3-diarize"]
+    assert result.command[2].endswith("/diarizer_input.wav")
     assert result.command[2] != str(audio_path)
     assert result.runner["returncode"] == 0
     assert result.runner["stdout"] == "runner-ok"
-    assert result.raw_payload["segment_count"] == 1
+    assert result.raw_payload["local_segment_count"] == 1
+    assert result.raw_payload["refinement_actions"] == ["merge x->y"]
 
 
 def test_diarize_audio_writes_mono_16khz_pcm_for_sortformer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -112,7 +138,7 @@ def test_diarize_audio_writes_mono_16khz_pcm_for_sortformer(tmp_path: Path, monk
     executable.write_text(
         f"""#!/bin/sh
 cp "$2" "{capture}"
-printf '%s\n' '{{"segments":[]}}' > "$4"
+: > "$6"
 """,
         encoding="utf-8",
     )
@@ -140,7 +166,7 @@ def test_diarize_audio_reports_nonzero_sortformer_exit(tmp_path: Path, monkeypat
     executable = tmp_path / "fluidaudio"
     executable.write_text(
         """#!/bin/sh
-echo sortformer-boom >&2
+echo diarizer-boom >&2
 exit 7
 """,
         encoding="utf-8",
@@ -157,7 +183,7 @@ exit 7
     with pytest.raises(RuntimeError) as exc_info:
         diarize_audio(audio)
 
-    assert "Sortformer failed with exit code 7: sortformer-boom" in str(exc_info.value)
+    assert "Diarizer failed with exit code 7: diarizer-boom" in str(exc_info.value)
 
 
 def test_diarize_audio_requires_sortformer_output_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,7 +201,7 @@ def test_diarize_audio_requires_sortformer_output_file(tmp_path: Path, monkeypat
     with pytest.raises(RuntimeError) as exc_info:
         diarize_audio(audio)
 
-    assert "Sortformer did not write expected output" in str(exc_info.value)
+    assert "Diarizer did not write expected output" in str(exc_info.value)
 
 
 def test_diarize_audio_missing_cli_error_points_to_readme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,7 +239,7 @@ def test_diarize_audio_times_out_hung_sortformer(tmp_path: Path, monkeypatch: py
     with pytest.raises(RuntimeError) as exc_info:
         diarize_audio(audio)
 
-    assert "Sortformer timed out after 0.2 seconds" in str(exc_info.value)
+    assert "Diarizer timed out after 0.2 seconds" in str(exc_info.value)
 
 
 def _wait_for_pid(pid_file: Path, timeout: float = 5.0) -> int:

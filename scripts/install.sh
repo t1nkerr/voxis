@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-FLUIDAUDIO_TAG="v0.9.1"
+FLUIDAUDIO_TAG="v0.18.7"
 FLUIDAUDIO_REPO="https://github.com/FluidInference/FluidAudio.git"
 
 usage() {
@@ -69,17 +69,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 config_dir="$HOME/.config/voxis"
 config_path="$config_dir/.env"
 
-uv tool install --force --python 3.12 "$repo_root"
-tool_bin="$(uv tool dir --bin)"
-
-if [[ ! -f "$config_path" ]]; then
-  mkdir -p "$config_dir"
-  install -m 600 "$repo_root/.env.example" "$config_path"
-  echo "Created config: $config_path"
-else
-  echo "Kept existing config: $config_path"
-fi
-
+# Build FluidAudio before touching the installed Voxis, so a failed build leaves the existing install untouched.
 if [[ "$with_diarize" -eq 1 ]]; then
   data_root="${XDG_DATA_HOME:-$HOME/.local/share}/voxis"
   fluid_checkout="$data_root/FluidAudio-$FLUIDAUDIO_TAG"
@@ -99,11 +89,29 @@ if [[ "$with_diarize" -eq 1 ]]; then
     echo "Built FluidAudio dependency was not found: $built_espeak" >&2
     exit 1
   fi
+  "$built_fluidaudio" nemotron3-diarize --help >/dev/null 2>&1 || {
+    echo "Built FluidAudio CLI has no nemotron3-diarize command: $built_fluidaudio" >&2
+    exit 1
+  }
+fi
+
+uv tool install --force --python 3.12 "$repo_root"
+tool_bin="$(uv tool dir --bin)"
+
+if [[ "$with_diarize" -eq 1 ]]; then
   rm -f "$tool_bin/fluidaudio"
   rm -rf "$tool_bin/ESpeakNG.framework"
   install -m 755 "$built_fluidaudio" "$tool_bin/fluidaudio"
   cp -R "$built_espeak" "$tool_bin/ESpeakNG.framework"
-  "$tool_bin/fluidaudio" --help >/dev/null
+  "$tool_bin/fluidaudio" nemotron3-diarize --help >/dev/null 2>&1
+fi
+
+if [[ ! -f "$config_path" ]]; then
+  mkdir -p "$config_dir"
+  install -m 600 "$repo_root/.env.example" "$config_path"
+  echo "Created config: $config_path"
+else
+  echo "Kept existing config: $config_path"
 fi
 
 doctor=("$tool_bin/voxis" doctor)

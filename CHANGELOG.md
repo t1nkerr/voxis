@@ -5,6 +5,26 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Diarization now runs NVIDIA Nemotron 3 Diarization through FluidAudio (`fluidaudio nemotron3-diarize --variant
+  offline`, FluidAudio v0.18.7) instead of Sortformer, then refines its speaker labels with a CAM++ zh/en
+  speaker-embedding model: a label holding two clearly different voices is split, and labels with near-identical
+  voices that are almost never active together are merged. Up to 8 local speakers instead of 4; splits can add more.
+  - Measured as the share of text-aligned words given the wrong speaker, on sets never used for tuning, each scored
+    once: 23 real podcasts with publisher speaker-labelled transcripts, 7.8% -> 2.3% (English 8.9% -> 1.4%,
+    Mandarin 5.4% -> 4.4%); 44 held-out AMI, AISHELL-4, Earnings-21 and RAMC recordings, 18.5% -> 5.9%, better on
+    every dataset and on 37 of 44 recordings. Three test podcasts with 28-39% speaker error fell to 0.1-5.2%;
+    one Mandarin test episode stayed around 25% with both diarizers.
+  - Known limits: on one Mandarin podcast a host is still split in two (6.3% vs Sortformer's 0.8%); calls with
+    more than 8 speakers vary by several points with tiny input changes.
+  - Requires FluidAudio v0.18.7 (`./scripts/install.sh --with-diarize`); `voxis doctor --require-diarize` now
+    rejects an older `fluidaudio` without `nemotron3-diarize`. The first diarized run downloads the Nemotron 3
+    CoreML model and the 28 MB CAM++ model (pinned revision, SHA-256 checked).
+  - `run.json` reports `diarizer_variant` in place of `sortformer_config`.
+- `install.sh` builds and checks FluidAudio before installing Voxis, so a failed build leaves the existing install
+  untouched.
+
 ### Fixed
 
 - `--language auto` no longer pins the language Qwen3-ASR detects on the first 60 s chunk. Chinese-English

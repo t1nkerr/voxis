@@ -14,10 +14,12 @@ classifiers = [
   "Topic :: Multimedia :: Sound/Audio :: Speech",
 ]
 dependencies = [
+  "huggingface-hub>=1.0,<2",
   "mlx-audio>=0.4,<1",
   "numpy>=2.0,<3",
   "openai>=1.99,<3",
   "python-dotenv>=1.0,<2",
+  "sherpa-onnx>=1.12,<3",
 ]
 
 [project.scripts]
