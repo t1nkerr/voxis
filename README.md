@@ -50,6 +50,15 @@ voxis doctor --require-diarize
 
 Use `~/.config/voxis/.env` for machine-local secrets.
 
+### Which voxis to run
+
+Run the installed `voxis` command from `PATH` (`which voxis`). Do not run `uv run voxis` from a source
+checkout for real work: a checkout runs whatever commit and local edits it holds, and its environment can
+carry its own `fluidaudio`, so it can behave differently from the installed command. A checkout prints a
+`voxis: note: running the development checkout ...` line on stderr to make this visible. Each run records
+which copy produced it in `run.json` under `voxis` (`install` is `pinned`, `checkout` or `installed`, with
+the commit when known); `voxis --version` and `voxis doctor` show the same.
+
 ### What each feature needs
 
 | Feature | Requirements |
@@ -135,6 +144,8 @@ over file values.
   Speaker mapping uses its separate low-thinking configuration.
 
 ## Development
+
+Development runs use the checkout (`uv run ...`); see [Which voxis to run](#which-voxis-to-run) for real work.
 
 ```bash
 uv sync

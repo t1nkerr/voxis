@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Every run says which copy of Voxis produced it. A source checkout run with `uv run` prints a stderr note
+  naming the checkout and commit; `voxis --version` and `voxis doctor` show the copy; `run.json` records it
+  under `voxis` (`version`, `install`: `pinned`/`checkout`/`installed`, `source`, `commit`,
+  `uncommitted_changes`). The README says to run the installed `voxis` for real work: a checkout runs its own
+  commit and can carry its own `fluidaudio`, which once left a checkout without working diarization while the
+  installed command had it.
 - Diarization now runs NVIDIA Nemotron 3 Diarization through FluidAudio (`fluidaudio nemotron3-diarize --variant
   offline`, FluidAudio v0.18.7) instead of Sortformer, then refines its speaker labels with a CAM++ zh/en
   speaker-embedding model: a label holding two clearly different voices is split, and labels with near-identical

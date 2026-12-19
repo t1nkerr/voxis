@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from voxis.install_info import install_info
 from voxis.audio import LoadedAudio, load_audio_file, sha256_file
 from voxis.asr import SAMPLE_RATE_HZ, AsrResult, transcribe_audio
 from voxis.config import VoxisConfig
@@ -449,6 +450,7 @@ def _run_receipt(
     return {
         "schema_version": "voxis_run_v1",
         "status": "succeeded",
+        "voxis": install_info().to_json(),
         "started_at_utc": started_at,
         "finished_at_utc": finished_at,
         "audio": {

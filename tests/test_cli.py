@@ -59,6 +59,7 @@ def test_transcribe_writes_phase_one_outputs(
     assert transcript.startswith("# Transcript\n")
     assert "Hello Claude Code" in transcript
     assert run["schema_version"] == "voxis_run_v1"
+    assert set(run["voxis"]) == {"version", "install", "source", "commit", "uncommitted_changes"}
     assert run["status"] == "succeeded"
     assert run["audio"]["size_bytes"] == len(b"fake audio")
     assert run["audio"]["duration_seconds"] == 1.0

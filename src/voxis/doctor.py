@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TextIO
 
 from voxis.config import CONFIG_PATH, load_config
+from voxis.install_info import install_info
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ def run_doctor(*, require_diarize: bool = False, stream: TextIO = sys.stdout) ->
             required=False,
         ),
     ]
+    print(f"[info] voxis: {install_info().describe()}", file=stream)
     for check in checks:
         label = "ok" if check.ready else ("missing" if check.required else "optional")
         print(f"[{label}] {check.name}: {check.detail}", file=stream)

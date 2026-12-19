@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Sequence
 
 from voxis import __version__
+from voxis.install_info import checkout_warning, install_info
 from voxis.config import load_config
 from voxis.doctor import run_doctor
 from voxis.run import TranscribeOptions, transcribe
@@ -14,7 +15,7 @@ from voxis.run import TranscribeOptions, transcribe
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="voxis", description="Standalone audio transcription CLI.")
-    parser.add_argument("--version", action="version", version=f"voxis {__version__}")
+    parser.add_argument("--version", action="version", version=f"voxis {__version__} ({install_info().describe()})")
     subparsers = parser.add_subparsers(dest="command")
 
     transcribe_parser = subparsers.add_parser("transcribe", help="Transcribe a local audio file.")
@@ -49,6 +50,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not hasattr(args, "func"):
         parser.print_help()
         return 2
+    warning = checkout_warning(install_info())
+    if warning is not None:
+        print(warning, file=sys.stderr)
     return int(args.func(args, parser))
 
 
