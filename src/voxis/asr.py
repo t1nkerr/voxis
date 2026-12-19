@@ -40,6 +40,8 @@ CHUNK_DURATION_SECONDS = 60.0
 MAX_TOKENS_PER_SECOND = 32.0
 MIN_CHUNK_MAX_TOKENS = 256
 DEGENERATION_RETRY_CHUNK_DURATION_SECONDS = 30.0
+# A part still flagged after the 30 s retry is re-decoded with these shorter chunks, in order.
+DEGENERATION_RETRY_CHUNK_DURATIONS_SECONDS = (DEGENERATION_RETRY_CHUNK_DURATION_SECONDS, 15.0, 8.0)
 DEGENERATION_RETRY_MAX_COVERAGE_GAP_SECONDS = 0.1
 DEGENERATION_RETRY_MAX_TOTAL_UNCOVERED_SECONDS = 0.1
 DEGENERATION_MIN_DURATION_SECONDS = 10.0
@@ -345,91 +347,173 @@ def _recover_degenerate_segments(
         )
         start = float(segment["start"])
         end = float(segment["end"])
-        start_sample = max(0, int(start * SAMPLE_RATE_HZ))
-        end_sample = min(len(waveform), max(start_sample, int(end * SAMPLE_RATE_HZ)))
-        _emit_progress(
-            progress,
-            "asr",
-            "segment_retry_started",
+        replacement = _retry_span(
+            start,
+            end,
             segment_index=index,
-            segment_start=segment["start"],
-            segment_end=segment["end"],
-            chunk_duration_seconds=DEGENERATION_RETRY_CHUNK_DURATION_SECONDS,
-            max_tokens_per_second=MAX_TOKENS_PER_SECOND,
-            context_prompt=False,
-            metrics=initial_metrics,
+            initial_metrics=initial_metrics,
+            chunk_durations=DEGENERATION_RETRY_CHUNK_DURATIONS_SECONDS,
+            waveform=waveform,
+            language=language,
+            progress=progress,
+            max_batch=max_batch,
+            retries=retries,
+            first_tier=True,
         )
-        try:
-            retry_output = _generate_chunked_asr(
-                waveform[start_sample:end_sample],
-                language=language,
-                chunk_duration=DEGENERATION_RETRY_CHUNK_DURATION_SECONDS,
-                system_prompt=None,
-                progress=None,
-                max_batch=max_batch,
-            )
-        except Exception as exc:
+        recovered.extend(replacement)
+    return recovered, retries
+
+
+def _retry_span(
+    start: float,
+    end: float,
+    *,
+    segment_index: int,
+    initial_metrics: dict[str, Any],
+    chunk_durations: tuple[float, ...],
+    waveform: Any,
+    language: str,
+    progress: ProgressCallback | None,
+    max_batch: int,
+    retries: list[dict[str, Any]],
+    first_tier: bool = False,
+) -> list[dict[str, Any]]:
+    """Re-decode a flagged span without the context prompt; re-decode any still-flagged part with shorter chunks.
+
+    Each tier must cover its span completely, and every segment it keeps must pass the degeneration guard. A part
+    that is still flagged after the shortest tier fails the run, as before. The first tier always runs (it drops
+    the context prompt); a later tier whose chunk is not shorter than its span is skipped, because it would decode
+    the same prompt-free single chunk again. If that leaves no tier, the part has already failed its last possible
+    decode and the run fails.
+    """
+    chunk_duration, *finer = chunk_durations
+    finer_tiers = tuple(finer)
+    if not first_tier and end - start <= chunk_duration:
+        if not finer_tiers:
             _emit_progress(
                 progress,
                 "asr",
                 "failed",
                 reason="degenerate_segment",
-                segment_index=index,
-                retry_error_type=type(exc).__name__,
-                retry_error_message=str(exc),
-                error_type=type(exc).__name__,
-                error_message=str(exc),
+                segment_index=segment_index,
+                initial_metrics=initial_metrics,
             )
-            raise RuntimeError(f"ASR degenerate segment retry failed at {start:.3f}-{end:.3f}s") from exc
+            raise RuntimeError(f"ASR degenerate segment persisted after retry at {start:.3f}-{end:.3f}s")
+        return _retry_span(
+            start,
+            end,
+            segment_index=segment_index,
+            initial_metrics=initial_metrics,
+            chunk_durations=finer_tiers,
+            waveform=waveform,
+            language=language,
+            progress=progress,
+            max_batch=max_batch,
+            retries=retries,
+        )
+    start_sample = max(0, int(start * SAMPLE_RATE_HZ))
+    end_sample = min(len(waveform), max(start_sample, int(end * SAMPLE_RATE_HZ)))
+    _emit_progress(
+        progress,
+        "asr",
+        "segment_retry_started",
+        segment_index=segment_index,
+        segment_start=json_time(start),
+        segment_end=json_time(end),
+        chunk_duration_seconds=chunk_duration,
+        max_tokens_per_second=MAX_TOKENS_PER_SECOND,
+        context_prompt=False,
+        metrics=initial_metrics,
+    )
+    try:
+        retry_output = _generate_chunked_asr(
+            waveform[start_sample:end_sample],
+            language=language,
+            chunk_duration=chunk_duration,
+            system_prompt=None,
+            progress=None,
+            max_batch=max_batch,
+        )
+    except Exception as exc:
+        _emit_progress(
+            progress,
+            "asr",
+            "failed",
+            reason="degenerate_segment",
+            segment_index=segment_index,
+            retry_error_type=type(exc).__name__,
+            retry_error_message=str(exc),
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        raise RuntimeError(f"ASR degenerate segment retry failed at {start:.3f}-{end:.3f}s") from exc
 
-        replacement, replacement_capped = _offset_retry_segments(
-            retry_output.segments,
-            capped_indices=retry_output.capped_segment_indices,
-            offset_seconds=start,
-            duration_seconds=end - start,
-        )
-        retry_metrics = [
-            _segment_degeneration_metrics(item, token_cap_hit=capped)
-            for item, capped in zip(replacement, replacement_capped, strict=True)
-        ]
-        coverage_metrics = _retry_coverage_metrics(
-            replacement,
-            span_start=start,
-            span_end=end,
-        )
-        retry_record = {
-            "segment_index": index,
-            "segment_start": segment["start"],
-            "segment_end": segment["end"],
+    replacement, replacement_capped = _offset_retry_segments(
+        retry_output.segments,
+        capped_indices=retry_output.capped_segment_indices,
+        offset_seconds=start,
+        duration_seconds=end - start,
+    )
+    retry_metrics = [
+        _segment_degeneration_metrics(item, token_cap_hit=capped)
+        for item, capped in zip(replacement, replacement_capped, strict=True)
+    ]
+    coverage_metrics = _retry_coverage_metrics(replacement, span_start=start, span_end=end)
+    retries.append(
+        {
+            "segment_index": segment_index,
+            "segment_start": json_time(start),
+            "segment_end": json_time(end),
+            "chunk_duration_seconds": chunk_duration,
             "initial_metrics": initial_metrics,
             "retry_metrics": retry_metrics,
             "coverage_metrics": coverage_metrics,
             "replacement_segment_count": len(replacement),
         }
-        retries.append(retry_record)
+    )
+    _emit_progress(
+        progress,
+        "asr",
+        "segment_retry_done",
+        segment_index=segment_index,
+        chunk_duration_seconds=chunk_duration,
+        replacement_segment_count=len(replacement),
+        metrics=retry_metrics,
+        coverage_metrics=coverage_metrics,
+    )
+    suspect = [metrics["suspect"] for metrics in retry_metrics]
+    if not replacement or not coverage_metrics["complete"] or (any(suspect) and not finer_tiers):
         _emit_progress(
             progress,
             "asr",
-            "segment_retry_done",
-            segment_index=index,
-            replacement_segment_count=len(replacement),
-            metrics=retry_metrics,
+            "failed",
+            reason="degenerate_segment",
+            segment_index=segment_index,
+            initial_metrics=initial_metrics,
+            retry_metrics=retry_metrics,
             coverage_metrics=coverage_metrics,
         )
-        if not replacement or not coverage_metrics["complete"] or any(metrics["suspect"] for metrics in retry_metrics):
-            _emit_progress(
-                progress,
-                "asr",
-                "failed",
-                reason="degenerate_segment",
-                segment_index=index,
-                initial_metrics=initial_metrics,
-                retry_metrics=retry_metrics,
-                coverage_metrics=coverage_metrics,
+        raise RuntimeError(f"ASR degenerate segment persisted after retry at {start:.3f}-{end:.3f}s")
+    result: list[dict[str, Any]] = []
+    for item, metrics, is_suspect in zip(replacement, retry_metrics, suspect, strict=True):
+        if not is_suspect:
+            result.append(item)
+            continue
+        result.extend(
+            _retry_span(
+                float(item["start"]),
+                float(item["end"]),
+                segment_index=segment_index,
+                initial_metrics=metrics,
+                chunk_durations=finer_tiers,
+                waveform=waveform,
+                language=language,
+                progress=progress,
+                max_batch=max_batch,
+                retries=retries,
             )
-            raise RuntimeError(f"ASR degenerate segment persisted after retry at {start:.3f}-{end:.3f}s")
-        recovered.extend(replacement)
-    return recovered, retries
+        )
+    return result
 
 
 def _offset_retry_segments(
@@ -641,6 +725,7 @@ def profile_payload(
             "maximum_loop_unit_chars": DEGENERATION_MAX_LOOP_UNIT_CHARS,
             "minimum_repeated_sequence_coverage": DEGENERATION_MIN_REPEATED_SEQUENCE_COVERAGE,
             "retry_chunk_duration_seconds": DEGENERATION_RETRY_CHUNK_DURATION_SECONDS,
+            "retry_chunk_durations_seconds": list(DEGENERATION_RETRY_CHUNK_DURATIONS_SECONDS),
             "retry_max_coverage_gap_seconds": DEGENERATION_RETRY_MAX_COVERAGE_GAP_SECONDS,
             "retry_max_total_uncovered_seconds": DEGENERATION_RETRY_MAX_TOTAL_UNCOVERED_SECONDS,
             "retry_count": degeneration_retry_count,

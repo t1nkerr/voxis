@@ -443,7 +443,7 @@ def test_diarized_transcribe_cancels_running_diarization_when_alignment_fails(
     )
 
 
-def test_degenerate_asr_segment_retries_once_then_fails_before_alignment(
+def test_degenerate_asr_segment_retries_every_tier_then_fails_before_alignment(
     tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     degenerate_text = "正常开头" + ("对" * 40_370)
@@ -461,10 +461,11 @@ def test_degenerate_asr_segment_retries_once_then_fails_before_alignment(
 
     assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--language", "zh", "--debug"]) == 1
 
-    assert len(calls["asr_calls"]) == 2
-    assert calls["split_calls"][1]["chunk_duration"] == 30.0
+    # The prompt-free retry runs at 30 s, then the still-flagged span at 15 s and 8 s, before the run fails.
+    assert len(calls["asr_calls"]) == 4
+    assert [call["chunk_duration"] for call in calls["split_calls"]] == [asr.CHUNK_DURATION_SECONDS, 30.0, 15.0, 8.0]
     assert calls["asr_calls"][1]["max_tokens"] == math.ceil(64.718 * asr.MAX_TOKENS_PER_SECOND)
-    assert "system_prompt" not in calls["asr_calls"][1]
+    assert all("system_prompt" not in call for call in calls["asr_calls"][1:])
     assert "aligner_calls" not in calls
     assert "ASR degenerate segment persisted after retry" in capsys.readouterr().err
     assert not (out / "transcript.md").exists()
@@ -517,6 +518,159 @@ def test_clean_segment_retry_replaces_only_suspect_span_with_absolute_timestamps
     assert calls["asr_waveform_lengths"] == [30 * asr.SAMPLE_RATE_HZ, 10 * asr.SAMPLE_RATE_HZ]
     run = json.loads((out / "run.json").read_text(encoding="utf-8"))
     assert run["providers"]["asr"]["degeneration_guard"]["retry_count"] == 1
+
+
+def test_part_still_flagged_after_30s_retry_is_recovered_with_15s_chunks(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    calls = install_fake_mlx(
+        monkeypatch,
+        asr_outputs=[
+            [{"start": 0.0, "end": 30.0, "text": "x" * 3_000, "language": "English"}],
+            [
+                {"start": 0.0, "end": 10.0, "text": "clean start", "language": "English"},
+                {"start": 10.0, "end": 30.0, "text": "y" * 2_000, "language": "English"},
+            ],
+            [{"start": 0.0, "end": 20.0, "text": "recovered end", "language": "English"}],
+        ],
+    )
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=30.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    debug = json.loads((out / "_debug" / "asr_segments.json").read_text(encoding="utf-8"))
+    assert [(segment["start"], segment["end"], segment["text"]) for segment in debug["segments"]] == [
+        (0.0, 10.0, "clean start"),
+        (10.0, 30.0, "recovered end"),
+    ]
+    # Only the still-flagged 20 s part is decoded again, as 15 s chunks; the clean 30 s-tier segment is kept.
+    assert calls["asr_waveform_lengths"] == [30 * asr.SAMPLE_RATE_HZ, 30 * asr.SAMPLE_RATE_HZ, 20 * asr.SAMPLE_RATE_HZ]
+    assert [call["chunk_duration"] for call in calls["split_calls"]] == [asr.CHUNK_DURATION_SECONDS, 30.0, 15.0]
+    assert [
+        (retry["chunk_duration_seconds"], retry["segment_start"], retry["segment_end"])
+        for retry in debug["degeneration_retries"]
+    ] == [(30.0, 0.0, 30.0), (15.0, 10.0, 30.0)]
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    guard = run["providers"]["asr"]["degeneration_guard"]
+    assert guard["retry_chunk_durations_seconds"] == [30.0, 15.0, 8.0]
+    assert guard["retry_count"] == 2
+
+
+def test_finer_tier_not_shorter_than_flagged_part_is_skipped(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    calls = install_fake_mlx(
+        monkeypatch,
+        asr_outputs=[
+            [{"start": 0.0, "end": 30.0, "text": "x" * 3_000, "language": "English"}],
+            [
+                {"start": 0.0, "end": 20.0, "text": "clean start", "language": "English"},
+                {"start": 20.0, "end": 30.0, "text": "y" * 2_000, "language": "English"},
+            ],
+            [{"start": 0.0, "end": 10.0, "text": "recovered end", "language": "English"}],
+        ],
+    )
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=30.0))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+
+    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"]) == 0
+
+    # A 15 s chunk would decode the 10 s part as the same single prompt-free chunk again, so it goes straight to 8 s.
+    assert [call["chunk_duration"] for call in calls["split_calls"]] == [asr.CHUNK_DURATION_SECONDS, 30.0, 8.0]
+    debug = json.loads((out / "_debug" / "asr_segments.json").read_text(encoding="utf-8"))
+    assert [segment["text"] for segment in debug["segments"]] == ["clean start", "recovered end"]
+
+
+def _run_retry_case(
+    tmp_path: Path, monkeypatch: MonkeyPatch, duration: float, **fake: Any
+) -> tuple[int, dict[str, Any], Path]:
+    calls = install_fake_mlx(monkeypatch, **fake)
+    monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=duration))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"fake audio")
+    out = tmp_path / "out"
+    code = main(["transcribe", "--audio", str(audio), "--out", str(out), "--debug"])
+    return code, calls, out
+
+
+def _segments(out: Path) -> list[tuple[float, float, str]]:
+    debug = json.loads((out / "_debug" / "asr_segments.json").read_text(encoding="utf-8"))
+    return [(segment["start"], segment["end"], segment["text"]) for segment in debug["segments"]]
+
+
+def test_part_still_flagged_at_15s_is_recovered_with_8s_chunks(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    code, calls, out = _run_retry_case(
+        tmp_path,
+        monkeypatch,
+        30.0,
+        asr_outputs=[
+            [{"start": 0.0, "end": 30.0, "text": "x" * 3_000, "language": "English"}],
+            [{"start": 0.0, "end": 30.0, "text": "y" * 3_000, "language": "English"}],
+            [
+                {"start": 0.0, "end": 12.0, "text": "clean start", "language": "English"},
+                {"start": 12.0, "end": 30.0, "text": "z" * 2_000, "language": "English"},
+            ],
+            [{"start": 0.0, "end": 18.0, "text": "recovered end", "language": "English"}],
+        ],
+    )
+
+    assert code == 0
+    assert [call["chunk_duration"] for call in calls["split_calls"]] == [asr.CHUNK_DURATION_SECONDS, 30.0, 15.0, 8.0]
+    assert calls["asr_waveform_lengths"][-1] == 18 * asr.SAMPLE_RATE_HZ
+    assert _segments(out) == [(0.0, 12.0, "clean start"), (12.0, 30.0, "recovered end")]
+
+
+def test_two_flagged_parts_are_recovered_in_place_around_a_clean_one(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    code, calls, out = _run_retry_case(
+        tmp_path,
+        monkeypatch,
+        60.0,
+        asr_outputs=[
+            [{"start": 0.0, "end": 60.0, "text": "x" * 6_000, "language": "English"}],
+            [
+                {"start": 0.0, "end": 20.0, "text": "y" * 2_000, "language": "English"},
+                {"start": 20.0, "end": 40.0, "text": "clean middle", "language": "English"},
+                {"start": 40.0, "end": 60.0, "text": "z" * 2_000, "language": "English"},
+            ],
+            [{"start": 0.0, "end": 20.0, "text": "recovered first", "language": "English"}],
+            [{"start": 0.0, "end": 20.0, "text": "recovered last", "language": "English"}],
+        ],
+    )
+
+    assert code == 0
+    assert calls["asr_waveform_lengths"][2:] == [20 * asr.SAMPLE_RATE_HZ, 20 * asr.SAMPLE_RATE_HZ]
+    assert _segments(out) == [
+        (0.0, 20.0, "recovered first"),
+        (20.0, 40.0, "clean middle"),
+        (40.0, 60.0, "recovered last"),
+    ]
+
+
+def test_flagged_part_no_tier_can_split_fails_without_decoding_it_again(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The 30 s tier cuts the span into 24 s + 6 s chunks; the 6 s chunk hits its token cap. Every finer tier would
+    # decode those 6 s as the same single chunk again, so the run fails at once.
+    code, calls, out = _run_retry_case(
+        tmp_path,
+        monkeypatch,
+        30.0,
+        asr_outputs=[
+            [{"start": 0.0, "end": 30.0, "text": "x" * 3_000, "language": "English"}],
+            [{"start": 0.0, "end": 24.0, "text": "clean start", "language": "English"}],
+            [{"start": 0.0, "end": 6.0, "text": "still looping", "language": "English"}],
+        ],
+        asr_generation_tokens=[1, 1, 10_000],
+        split_plans=[[30.0], [24.0, 6.0]],
+    )
+
+    assert code == 1
+    assert len(calls["asr_calls"]) == 3
+    assert "ASR degenerate segment persisted after retry at 24.000-30.000s" in capsys.readouterr().err
+    assert not (out / "transcript.md").exists()
 
 
 def test_first_pass_caps_tokens_per_chunk_offsets_segments_and_pins_probed_language(
@@ -760,7 +914,7 @@ def test_token_cap_hit_on_retry_fails_closed(
     install_fake_mlx(
         monkeypatch,
         asr_outputs=[[{"start": 0.0, "end": 60.0, "text": "still looping", "language": "en"}]],
-        asr_generation_tokens=[10_000, 10_000],
+        asr_generation_tokens=[10_000] * 4,
     )
     monkeypatch.setattr("voxis.run.load_audio_file", _fake_loaded_audio(tmp_path, duration_seconds=60.0))
     audio = tmp_path / "sample.wav"

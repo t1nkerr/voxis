@@ -38,6 +38,18 @@ All notable changes to this project are documented here. The format is based on
   - Chinese and English are pinned as `zh` and `en`, as with explicit `--language`, so the forced aligner now gets
     `zh` where old auto passed `Chinese`. That tokenizes some text differently (for example numbers and
     percentages), so word counts and boundaries can differ from old auto even when the ASR text is the same.
+- A transcription no longer fails when only part of a looping chunk keeps looping after the 30 s retry. That part
+  alone is decoded again with 15 s chunks, then 8 s chunks, and every segment kept must still pass the repetition
+  guard; if the 8 s pass still loops, the run fails as before. Transcripts change only for runs that would otherwise
+  have failed.
+  - Of 5 long recordings (4 dev recordings of 183 transcribed, plus a Kipp episode) that failed this way, 4 now
+    succeed. Their recovered text matches the human references or reads correctly. The fifth still fails: its
+    looping span is music after an earnings call ends.
+  - Two recordings whose loop the 30 s retry already fixed give identical transcripts before and after.
+  - `run.json` lists the tiers as `degeneration_guard.retry_chunk_durations_seconds`; each
+    `_debug/asr_segments.json` retry record gives its `chunk_duration_seconds`. `degeneration_guard.retry_count`
+    now counts retry decodes across all tiers, so one looping part recovered at 15 s counts 2.
+  - A still-looping part shorter than every remaining tier fails at once instead of being decoded again unchanged.
 
 ## [0.1.0] - 2026-07-18
 
