@@ -16,11 +16,11 @@ from voxis.audio import LoadedAudio, load_audio_file, sha256_file
 from voxis.asr import SAMPLE_RATE_HZ, AsrResult, transcribe_audio
 from voxis.config import VoxisConfig
 from voxis.device import mlx_device_payload
-from voxis.diarization_policy import (
-    SortformerPolicyResult,
-    apply_sortformer_policy,
-    assigned_words_payload,
+from voxis.word_assignment import (
+    WORD_ASSIGNMENT_METHOD,
+    AssignedWord,
     assign_words_by_largest_overlap,
+    assigned_words_payload,
     turns_from_assigned_words,
 )
 from voxis.diarize import (
@@ -116,26 +116,7 @@ def transcribe(options: TranscribeOptions, config: VoxisConfig) -> int:
             if diarization_result is not None
             else []
         )
-        pre_policy_turns = turns_from_assigned_words(assigned_words)
-        if assigned_words:
-            progress.event("policy", "started", {"word_count": len(assigned_words)})
-            policy_result = apply_sortformer_policy(
-                assigned_words,
-                speaker_mapping={},
-                language=_sortformer_policy_language(options=options, asr_result=asr_result),
-            )
-            raw_turns = turns_from_assigned_words(policy_result.words)
-            progress.event(
-                "policy",
-                "done",
-                {
-                    "changed_word_count": policy_result.audit["changed_word_count"],
-                    "turn_count": len(raw_turns),
-                },
-            )
-        else:
-            policy_result = None
-            raw_turns = []
+        raw_turns = turns_from_assigned_words(assigned_words)
         if options.diarize and raw_turns:
             progress.event(
                 "speaker_map",
@@ -194,8 +175,7 @@ def transcribe(options: TranscribeOptions, config: VoxisConfig) -> int:
                 asr_result,
                 diarize_enabled=options.diarize,
                 diarization_result=diarization_result,
-                policy_result=policy_result,
-                pre_policy_turns=pre_policy_turns,
+                assigned_words=assigned_words,
                 raw_turns=raw_turns,
                 speaker_map_result=speaker_map_result,
                 polish_result=polish_result,
@@ -209,7 +189,6 @@ def transcribe(options: TranscribeOptions, config: VoxisConfig) -> int:
                     transcript_path=transcript_path,
                     asr_result=asr_result,
                     diarization_result=diarization_result,
-                    policy_result=policy_result,
                     speaker_map_result=speaker_map_result,
                     turns=turns,
                     polish_result=polish_result,
@@ -331,8 +310,7 @@ def _write_debug(
     *,
     diarize_enabled: bool,
     diarization_result: DiarizationResult | None,
-    policy_result: SortformerPolicyResult | None,
-    pre_policy_turns: list[Turn],
+    assigned_words: list[AssignedWord],
     raw_turns: list[Turn],
     speaker_map_result: SpeakerMapResult | None,
     polish_result: PolishResult | None,
@@ -363,11 +341,9 @@ def _write_debug(
                     "backend": DIARIZATION_BACKEND_ID,
                     "model": DIARIZATION_MODEL_ID,
                     "spans": spans_payload(diarization_result.spans if diarization_result is not None else []),
-                    "pre_policy_turns": turns_payload(pre_policy_turns),
                     "turns": turns_payload(raw_turns),
                     "sortformer": _diarization_result_payload(diarization_result),
-                    "policy": policy_result.audit if policy_result is not None else None,
-                    "words": assigned_words_payload(policy_result.words) if policy_result is not None else [],
+                    "words": assigned_words_payload(assigned_words),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -408,15 +384,6 @@ def _format_turn_line(turn: Turn) -> str:
     return f"[{format_timestamp(turn.start)}] {turn.speaker}: {turn.text}"
 
 
-def _sortformer_policy_language(*, options: TranscribeOptions, asr_result: AsrResult) -> str:
-    if options.language in {"en", "zh"}:
-        return options.language
-    detected = asr_result.language.lower()
-    if "chinese" in detected or detected.startswith("zh"):
-        return "zh"
-    return "en"
-
-
 def _diarization_result_payload(result: DiarizationResult | None) -> dict[str, Any] | None:
     if result is None:
         return None
@@ -438,7 +405,6 @@ def _run_receipt(
     transcript_path: Path,
     asr_result: AsrResult,
     diarization_result: DiarizationResult | None,
-    policy_result: SortformerPolicyResult | None,
     speaker_map_result: SpeakerMapResult | None,
     turns: list[Turn],
     polish_result: PolishResult | None,
@@ -488,14 +454,7 @@ def _run_receipt(
                 ),
                 "span_count": len(diarization_result.spans) if diarization_result is not None else 0,
                 "turn_count": len(turns),
-                "word_assignment_method": (
-                    policy_result.audit["word_assignment_method"] if policy_result is not None else None
-                ),
-                "policy_id": policy_result.audit["policy_id"] if policy_result is not None else None,
-                "language_policy": policy_result.audit["language_policy"] if policy_result is not None else None,
-                "policy_changed_word_count": (
-                    policy_result.audit["changed_word_count"] if policy_result is not None else 0
-                ),
+                "word_assignment_method": WORD_ASSIGNMENT_METHOD if diarization_result is not None else None,
                 "diarizer_variant": DIARIZER_VARIANT,
             },
             "speaker_map": speaker_map_provider_payload(speaker_map_result, enabled=options.diarize),

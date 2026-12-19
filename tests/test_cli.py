@@ -1225,14 +1225,15 @@ def test_diarize_writes_speaker_turns(tmp_path: Path, monkeypatch: MonkeyPatch) 
     assert run["providers"]["diarization"]["status"] == "succeeded"
     assert run["providers"]["diarization"]["span_count"] == 2
     assert run["providers"]["diarization"]["turn_count"] == 2
-    assert run["providers"]["diarization"]["policy_id"] == "sortformer_language_boundary_policy_v1"
+    assert run["providers"]["diarization"]["word_assignment_method"] == "largest_overlap_v2"
+    assert "policy_id" not in run["providers"]["diarization"]
     assert run["providers"]["speaker_map"]["status"] == "skipped_no_llm_key"
     assert run["providers"]["speaker_map"]["evidence_mode"] == "probe_only"
     assert run["transcript"]["turn_count"] == 2
     assert diarization["backend"] == "nemotron3"
     assert len(diarization["spans"]) == 2
     assert len(diarization["turns"]) == 2
-    assert diarization["policy"]["policy_id"] == "sortformer_language_boundary_policy_v1"
+    assert "policy" not in diarization
     assert speaker_map["status"] == "skipped_no_llm_key"
     assert speaker_map["evidence_mode"] == "probe_only"
     assert len(diarization["words"]) == 2
@@ -1647,98 +1648,6 @@ def test_diarize_debug_writes_empty_diarization_file(tmp_path: Path, monkeypatch
     diarization = json.loads((out / "_debug" / "diarization.json").read_text(encoding="utf-8"))
     assert diarization["spans"] == []
     assert diarization["turns"] == []
-
-
-def test_auto_language_routes_sortformer_policy_from_asr_metadata(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    install_fake_mlx(monkeypatch, language="Chinese", words=("我", "们"))
-    install_fake_diarize(
-        monkeypatch,
-        [
-            DiarizeSpan(start=0.0, end=0.3, speaker="SPEAKER_00"),
-            DiarizeSpan(start=0.3, end=1.0, speaker="SPEAKER_01"),
-        ],
-    )
-    audio = tmp_path / "sample.wav"
-    audio.write_bytes(b"fake audio")
-    out = tmp_path / "out"
-
-    assert main(["transcribe", "--audio", str(audio), "--out", str(out), "--diarize", "--debug"]) == 0
-
-    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
-    diarization = json.loads((out / "_debug" / "diarization.json").read_text(encoding="utf-8"))
-    assert run["transcript"]["language"] == "Chinese"
-    assert run["providers"]["diarization"]["language_policy"] == "zh_boundary_repair_profile_v1"
-    assert diarization["policy"]["language"] == "zh"
-    assert diarization["policy"]["language_policy"] == "zh_boundary_repair_profile_v1"
-    assert diarization["policy"]["parameters"]["boundary_guard_mode"] == "strict_overlap_margin"
-
-
-def test_non_probe_unknown_sortformer_cluster_is_repaired(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    words = tuple(f"w{index}" for index in range(45))
-    starts = tuple(index * 0.4 for index in range(len(words)))
-    speaker_sequence = ["SPEAKER_00" if index % 2 == 0 else "SPEAKER_01" for index in range(len(words))]
-    speaker_sequence[20] = "SPEAKER_00"
-    speaker_sequence[21] = "SPEAKER_02"
-    speaker_sequence[22] = "SPEAKER_00"
-    spans = [
-        DiarizeSpan(start=starts[index], end=starts[index] + 0.25, speaker=speaker_sequence[index])
-        for index in range(len(words))
-    ]
-    install_fake_mlx(monkeypatch, words=words, word_starts=starts)
-    install_fake_diarize(monkeypatch, spans)
-    monkeypatch.setenv("BAILIAN_API_KEY", "test-key")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
-
-    def fake_speaker_map_llm(
-        prompt: str,
-        *,
-        config: Any,
-        model: str,
-        schema_name: str,
-        schema: dict[str, object],
-        max_tokens: int = 2048,
-        extra_body: dict[str, object] | None = None,
-    ) -> LLMResponse:
-        mapping_schema = schema["properties"]["mapping"]  # type: ignore[index]
-        assert mapping_schema["required"] == ["SPEAKER_00", "SPEAKER_01"]  # type: ignore[index]
-        assert "SPEAKER_02" not in mapping_schema["properties"]  # type: ignore[index]
-        return LLMResponse(
-            '{"mapping":{"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}}',
-            elapsed_seconds=0.2,
-            prompt_tokens=8,
-            completion_tokens=4,
-        )
-
-    monkeypatch.setattr("voxis.speaker_map.call_json_schema_llm", fake_speaker_map_llm)
-    audio = tmp_path / "sample.wav"
-    audio.write_bytes(b"fake audio")
-    out = tmp_path / "out"
-
-    assert (
-        main(
-            [
-                "transcribe",
-                "--audio",
-                str(audio),
-                "--out",
-                str(out),
-                "--diarize",
-                "--debug",
-                "--context",
-                "Host: Alice. Guest: Bob.",
-            ]
-        )
-        == 0
-    )
-
-    transcript = (out / "transcript.md").read_text(encoding="utf-8")
-    diarization = json.loads((out / "_debug" / "diarization.json").read_text(encoding="utf-8"))
-    speaker_map = json.loads((out / "_debug" / "speaker_map.json").read_text(encoding="utf-8"))
-    assert "SPEAKER_02" not in speaker_map["all_turn_speakers"]
-    assert "SPEAKER_02" not in speaker_map["mapping"]
-    assert diarization["policy"]["unknown_boundary_repair_count"] == 1
-    assert "Unknown (SPEAKER_02)" not in transcript
-    assert "SPEAKER_02" not in transcript
 
 
 def test_polish_replaces_diarized_transcript_body(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

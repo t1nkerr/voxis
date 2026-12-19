@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Diarized words now go to the speaker whose spans overlap them most, with no further rules. The two Sortformer-era
+  boundary rules are gone: on 85 development recordings with Nemotron 3, the stray-speaker repair fired once and
+  the turn-edge guard changed wrong-speaker words by 0.03 to 0.13 points (English only). `run.json` drops
+  `providers.diarization.policy_id`, `language_policy` and `policy_changed_word_count`; `_debug/diarization.json`
+  drops `policy` and `pre_policy_turns`, and its words drop `original_speaker`.
 - Every run says which copy of Voxis produced it. A source checkout run with `uv run` prints a stderr note
   naming the checkout and commit; `voxis --version` and `voxis doctor` show the copy; `run.json` records it
   under `voxis` (`version`, `install`: `pinned`/`checkout`/`installed`, `source`, `commit`,

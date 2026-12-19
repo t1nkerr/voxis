@@ -76,10 +76,8 @@ Machine setup:
   3D-Speaker CAM++ zh/en model (ONNX via sherpa-onnx, pinned Hugging Face revision and SHA-256) embeds ~8 s pieces of
   each local turn; a label whose pieces form two clearly different voices is split, and labels with near-identical
   voices that are almost never active together are merged. Speakers are then numbered by first appearance.
-- Word policy: largest-overlap assignment plus language-profiled boundary repair.
-  FluidAudio receives no language setting. With `--language auto`, Voxis reads ASR segment language metadata
-  and chooses the English or Chinese post-assignment policy profile. Explicit `--language en|zh` overrides
-  ASR-detected language for both ASR and policy routing.
+- Word assignment (`voxis.word_assignment`): each aligned word goes to the speaker whose spans overlap it most;
+  a word with no overlap goes to the nearest span. FluidAudio receives no language setting.
 - Speaker mapping: JSON schema mode on code default model `deepseek-v4-flash`.
 - Polish: OpenAI-compatible chat endpoint on code default model `qwen3.8-flash`.
   - Default base URL: `https://dashscope.aliyuncs.com/compatible-mode/v1` (override with `VOXIS_LLM_BASE_URL`).
